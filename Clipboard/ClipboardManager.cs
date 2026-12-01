@@ -353,6 +353,16 @@ public static class ClipboardManager
 				return (IntPtr)1;
 			}
 
+			// 積み上げ中のCtrl+Vは、元のVを渡さずに積み上げた内容を連結して貼り付ける。
+			if (isKeyDown && _isStacking && vkCode == NativeMethods.VK_V && !_swallowWinVKeyUp &&
+				IsKeyDown(NativeMethods.VK_CONTROL) && !IsKeyDown(NativeMethods.VK_SHIFT) &&
+				!IsKeyDown(NativeMethods.VK_MENU) && !_winKeySuppressed && !IsPhysicalWindowsKeyDown())
+			{
+				_swallowWinVKeyUp = true;
+				HandleCtrlVFromHook();
+				return (IntPtr)1;
+			}
+
 			if (TryHandleVisibleWindowKey(vkCode, isKeyDown, isKeyUp))
 			{
 				return (IntPtr)1;
@@ -724,38 +734,80 @@ public static class ClipboardManager
 				return;
 			}
 
-			try
-			{
-				// 直前のコピーの変更通知より先にWin+Vが届いても、最後の内容を含める。
-				if (NativeMethods.GetClipboardSequenceNumber() != _lastStackClipboardSequence)
-				{
-					CaptureAndSaveClipboard();
-				}
-				int count = _stackedTexts.Count;
-				if (count == 0)
-				{
-					EndStacking();
-					return;
-				}
-
-				if (targetWindow == IntPtr.Zero || !NativeMethods.IsWindow(targetWindow))
-				{
-					Logger.Warning("ClipboardManager: 積み上げの貼り付け先が見つからないため、積み上げを継続します。");
-					return;
-				}
-
-				string text = string.Join(ClipboardSettings.ConcatenationSeparator, _stackedTexts);
-				SetClipboardText(text);
-				EndStacking();
-				PasteToTargetWindow(targetWindow, IsConsoleLikeWindow(targetWindow));
-				Logger.Debug($"ClipboardManager: 積み上げた内容を結合して貼り付けました。Count={count}");
-			}
-			catch (Exception ex)
-			{
-				Logger.Error(ex, "ClipboardManager: 積み上げた内容の貼り付けに失敗しました。");
-				MessageBox.Show("積み上げた内容の貼り付けに失敗しました。", "Clipboard", MessageBoxButton.OK, MessageBoxImage.Error);
-			}
+			PasteStackedTexts(targetWindow, () => PasteToTargetWindow(targetWindow, IsConsoleLikeWindow(targetWindow)), pasteWhenEmpty: false);
 		});
+	}
+
+	private static void HandleCtrlVFromHook()
+	{
+		IntPtr targetWindow = NativeMethods.GetForegroundWindow();
+		DispatchToUi(() =>
+		{
+			if (!_isStacking)
+			{
+				// 積み上げが既に終わっていれば、通常のCtrl+Vとして貼り付ける。
+				SendCtrlVPaste();
+				return;
+			}
+
+			PasteStackedTexts(targetWindow, SendCtrlVPaste, pasteWhenEmpty: true);
+		});
+	}
+
+	private static void SendCtrlVPaste()
+	{
+		// Ctrlを押したままなら利用者のCtrlを解放しないよう、Vだけを送る。
+		if (IsKeyDown(NativeMethods.VK_CONTROL))
+		{
+			SendInput(new[]
+			{
+				CreateKeyInput(NativeMethods.VK_V, false),
+				CreateKeyInput(NativeMethods.VK_V, true)
+			}, "paste key");
+			return;
+		}
+
+		SendKeyCombination(NativeMethods.VK_CONTROL, NativeMethods.VK_V);
+	}
+
+	private static void PasteStackedTexts(IntPtr targetWindow, Action paste, bool pasteWhenEmpty)
+	{
+		try
+		{
+			// 直前のコピーの変更通知より先に貼り付けキーが届いても、最後の内容を含める。
+			if (NativeMethods.GetClipboardSequenceNumber() != _lastStackClipboardSequence)
+			{
+				CaptureAndSaveClipboard();
+			}
+			int count = _stackedTexts.Count;
+			if (count == 0)
+			{
+				EndStacking();
+				// Ctrl+Vで積み上げが空なら、押されたキーどおり現在の内容を貼り付ける。
+				if (pasteWhenEmpty)
+				{
+					paste();
+				}
+				return;
+			}
+
+			if (targetWindow == IntPtr.Zero || !NativeMethods.IsWindow(targetWindow))
+			{
+				Logger.Warning("ClipboardManager: 積み上げの貼り付け先が見つからないため、積み上げを継続します。");
+				return;
+			}
+
+			string text = string.Join(ClipboardSettings.ConcatenationSeparator, _stackedTexts);
+			SetClipboardText(text);
+			EndStacking();
+			paste();
+			Logger.Debug($"ClipboardManager: 積み上げた内容を結合して貼り付けました。Count={count}");
+		}
+		catch (Exception ex)
+		{
+			Logger.Error(ex, "ClipboardManager: 積み上げた内容の貼り付けに失敗しました。");
+			MessageBox.Show("積み上げた内容の貼り付けに失敗しました。", "Clipboard", MessageBoxButton.OK, MessageBoxImage.Error);
+		}
 	}
 
 	private static void EndStacking()
