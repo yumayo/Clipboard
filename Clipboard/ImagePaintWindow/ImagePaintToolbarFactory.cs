@@ -69,7 +69,7 @@ internal static class ImagePaintToolbarFactory
 		var checkBox = new CheckBox
 		{
 			Content = "数字の番号を付ける",
-			IsChecked = true,
+			IsChecked = false,
 			Margin = new Thickness(12, 0, 0, 0),
 			VerticalAlignment = VerticalAlignment.Center
 		};

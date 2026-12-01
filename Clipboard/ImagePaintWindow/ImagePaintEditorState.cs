@@ -45,7 +45,7 @@ internal sealed class PaintToolState
 
 	internal bool IsUpdatingFontSizeTextBox { get; set; }
 
-	internal bool ShowOutlineNumbers { get; set; } = true;
+	internal bool ShowOutlineNumbers { get; set; }
 
 	internal PaintRectangle? ActivePaintRectangle { get; set; }
 
