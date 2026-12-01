@@ -153,25 +153,13 @@ public static class ClipboardManager
 	{
 		try
 		{
-			ClipboardStoredContent? content = ClipboardDatabase.LoadContent(historyId);
-			if (content == null)
+			string? sourceText = ClipboardDatabase.LoadTableTextSource(historyId);
+			if (sourceText == null)
 			{
-				Logger.Warning($"ClipboardManager: 履歴が見つかりません: Id={historyId}");
+				Logger.Warning($"ClipboardManager: 表形式へ変換できる文字列がない履歴です: Id={historyId}");
 				return false;
 			}
 
-			if (content.Kind is not (ClipboardHistoryKind.Text or ClipboardHistoryKind.Html or ClipboardHistoryKind.Rtf))
-			{
-				Logger.Warning($"ClipboardManager: テキストではない履歴は表形式へ変換できません: Id={historyId} Kind={content.Kind}");
-				return false;
-			}
-
-			string sourceText = content.PlainText ?? (content.Kind switch
-			{
-				ClipboardHistoryKind.Html => FallbackConvertHtmlToPlainText(Encoding.UTF8.GetString(content.Bytes)),
-				ClipboardHistoryKind.Rtf => FallbackConvertRtfToPlainText(Encoding.UTF8.GetString(content.Bytes)),
-				_ => Encoding.UTF8.GetString(content.Bytes)
-			});
 			string convertedText = ClipboardTableTextConverter.Convert(sourceText, format);
 			bool useConsolePaste = preferPlainTextPaste || IsConsoleLikeWindow(targetWindow);
 			SetClipboardText(convertedText);

@@ -525,6 +525,47 @@ internal static class ClipboardDatabase
 		}
 	}
 
+	// 表形式(TSV/CSV/Markdown)へ変換する元テキストを取得する。
+	// 画像履歴は画像本体を読み込まず、コピー時に一緒に保存した文字列(Excelのセル等)を使う。
+	public static string? LoadTableTextSource(long id)
+	{
+		Initialize();
+		lock (Sync)
+		{
+			using var connection = OpenConnection();
+			using var command = connection.CreateCommand();
+			command.CommandText =
+				"""
+				SELECT kind, CASE WHEN kind = $image_kind THEN NULL ELSE content END, plain_text
+				FROM clipboard_history
+				WHERE id = $id;
+				""";
+			AddParameter(command, "$id", id);
+			AddParameter(command, "$image_kind", (int)ClipboardHistoryKind.Image);
+			using var reader = command.ExecuteReader();
+			if (!reader.Read())
+			{
+				return null;
+			}
+
+			var kind = (ClipboardHistoryKind)reader.GetInt32(0);
+			string? plainText = reader.IsDBNull(2) ? null : reader.GetString(2);
+			if (kind == ClipboardHistoryKind.Image)
+			{
+				return plainText == null ? null : ClipboardTextNormalizer.NormalizeForPaste(plainText);
+			}
+
+			if (kind is not (ClipboardHistoryKind.Text or ClipboardHistoryKind.Html or ClipboardHistoryKind.Rtf) ||
+				reader.IsDBNull(1))
+			{
+				return null;
+			}
+
+			byte[] content = (byte[])reader.GetValue(1);
+			return ClipboardHistoryMetadata.CreateConvertibleText(content, kind, plainText);
+		}
+	}
+
 	public static SqliteConnection OpenMigrationConnection()
 	{
 		Initialize();

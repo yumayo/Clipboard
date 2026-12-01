@@ -2040,6 +2040,22 @@ internal sealed class ClipboardHistoryWindow : Window
 
 	private static (string PreviewText, bool IsTableText) CreateTextEntryInfo(ClipboardHistorySummary summary)
 	{
+		if (summary.Kind == ClipboardHistoryKind.Image)
+		{
+			// Excelのセルなど、画像と一緒に文字列もコピーされた場合は表形式でも貼り付けられるようにする。
+			try
+			{
+				string? tableTextSource = ClipboardDatabase.LoadTableTextSource(summary.Id);
+				return (summary.PreviewText,
+					tableTextSource != null && ClipboardTableTextConverter.IsTableText(tableTextSource));
+			}
+			catch (Exception ex)
+			{
+				Logger.Debug($"ClipboardHistoryWindow: 画像履歴の文字列の形式判定に失敗しました。Id={summary.Id} Error={ex.Message}");
+				return (summary.PreviewText, false);
+			}
+		}
+
 		if (summary.Kind is not (ClipboardHistoryKind.Text or ClipboardHistoryKind.Html or ClipboardHistoryKind.Rtf))
 		{
 			return (summary.PreviewText, false);
@@ -2140,6 +2156,19 @@ internal sealed class ClipboardHistoryWindow : Window
 		return Task.Run(() =>
 		{
 			cancellationToken.ThrowIfCancellationRequested();
+			if (tableTextFormat.HasValue)
+			{
+				string tableText = ClipboardTableTextConverter.Convert(
+					ClipboardDatabase.LoadTableTextSource(entry.Id) ?? string.Empty,
+					tableTextFormat.Value);
+				return new HistoryHoverPreview
+				{
+					// 画像履歴でも変換後の文字列をプレビューする。
+					Kind = ClipboardHistoryKind.Text,
+					Text = TrimHoverPreviewText(string.IsNullOrWhiteSpace(tableText) ? entry.PreviewText : tableText)
+				};
+			}
+
 			ClipboardStoredContent? content = ClipboardDatabase.LoadContent(entry.Id);
 			cancellationToken.ThrowIfCancellationRequested();
 			if (content == null)
@@ -2172,13 +2201,7 @@ internal sealed class ClipboardHistoryWindow : Window
 				};
 			}
 
-			string text = tableTextFormat.HasValue
-				? ClipboardHistoryMetadata.CreateConvertibleText(content.Bytes, content.Kind, content.PlainText)
-				: ClipboardHistoryMetadata.CreateDisplayText(content.Bytes, content.Kind, content.PlainText);
-			if (tableTextFormat.HasValue)
-			{
-				text = ClipboardTableTextConverter.Convert(text, tableTextFormat.Value);
-			}
+			string text = ClipboardHistoryMetadata.CreateDisplayText(content.Bytes, content.Kind, content.PlainText);
 			if (string.IsNullOrWhiteSpace(text))
 			{
 				text = entry.PreviewText;
@@ -2842,7 +2865,7 @@ internal sealed class ClipboardHistoryWindow : Window
 		{
 			var grid = new Grid();
 			bool supportsTableTextPaste = entry.IsTableText &&
-				(entry.Kind is ClipboardHistoryKind.Text or ClipboardHistoryKind.Html or ClipboardHistoryKind.Rtf);
+				(entry.Kind is ClipboardHistoryKind.Text or ClipboardHistoryKind.Html or ClipboardHistoryKind.Rtf or ClipboardHistoryKind.Image);
 			bool hasThumbnail = entry.Kind is ClipboardHistoryKind.Image or ClipboardHistoryKind.Video;
 			if (hasThumbnail)
 			{
@@ -2886,9 +2909,21 @@ internal sealed class ClipboardHistoryWindow : Window
 
 				if (entry.Kind == ClipboardHistoryKind.Image)
 				{
-					var paintButton = CreatePaintButton();
-					Grid.SetColumn(paintButton, 2);
-					grid.Children.Add(paintButton);
+					var actionPanel = new StackPanel
+					{
+						Orientation = Orientation.Horizontal,
+						VerticalAlignment = VerticalAlignment.Center
+					};
+					if (supportsTableTextPaste)
+					{
+						var formatButtons = CreateTableTextPasteButtons();
+						formatButtons.Margin = new Thickness(0, 0, 4, 0);
+						actionPanel.Children.Add(formatButtons);
+					}
+
+					actionPanel.Children.Add(CreatePaintButton());
+					Grid.SetColumn(actionPanel, 2);
+					grid.Children.Add(actionPanel);
 				}
 			}
 			else
