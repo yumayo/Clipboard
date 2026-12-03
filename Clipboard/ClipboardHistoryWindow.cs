@@ -164,9 +164,10 @@ internal sealed class ClipboardHistoryWindow : Window
 		DockPanel.SetDock(_selectionFooter, Dock.Bottom);
 		rootPanel.Children.Add(_selectionFooter);
 
+		// 125%/150%/175% などの拡大率でも縦位置が物理ピクセル境界に揃うよう、縦方向の寸法は 4 の倍数にする。
 		_listPanel = new StackPanel
 		{
-			Margin = new Thickness(10)
+			Margin = new Thickness(10, 12, 10, 12)
 		};
 		_listPanel.SizeChanged += (_, _) => RequestStickyDateHeaderUpdate();
 
@@ -2332,14 +2333,17 @@ internal sealed class ClipboardHistoryWindow : Window
 		public HistoryDateSeparatorControl(DateTime date)
 		{
 			Date = date;
+			// 余白込みの高さを 4 の倍数 (8 + 18 + 6 = 32) に固定し、拡大率による端数でスクロール位置がずれないようにする。
 			Margin = new Thickness(0, 8, 0, 6);
 			Padding = new Thickness(2, 0, 2, 0);
+			Height = 18;
 			Focusable = false;
 			var label = new TextBlock
 			{
 				Text = FormatDate(date),
 				FontSize = 12,
-				FontWeight = FontWeights.SemiBold
+				FontWeight = FontWeights.SemiBold,
+				VerticalAlignment = VerticalAlignment.Center
 			};
 			label.SetResourceReference(TextBlock.ForegroundProperty, AppTheme.MutedTextBrushKey);
 			Child = label;
@@ -2459,9 +2463,12 @@ internal sealed class ClipboardHistoryWindow : Window
 			Padding = new Thickness(10);
 			BorderThickness = new Thickness(1);
 			Cursor = Cursors.Hand;
+			// 余白込みの高さ (カード + 下マージン 8) を 4 の倍数にする。
+			// 端数があると 125% などの拡大率で 0.5 物理ピクセルのずれが生じ、矢印キーで移動するたびに
+			// 選択カードが全部見えたり一部切れたりを交互に繰り返してしまう。
 			Height = entry.Kind is ClipboardHistoryKind.Image or ClipboardHistoryKind.Video
-				? ClipboardHistoryMetadata.ThumbnailLogicalHeight + 22
-				: 78;
+				? ClipboardHistoryMetadata.ThumbnailLogicalHeight + 24
+				: 80;
 			HorizontalAlignment = HorizontalAlignment.Stretch;
 			Focusable = true;
 			_selectionCheckBox = CreateSelectionCheckBox();
