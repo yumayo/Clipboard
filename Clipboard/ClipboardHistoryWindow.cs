@@ -2389,10 +2389,14 @@ internal sealed class ClipboardHistoryWindow : Window
 		public HistoryDateSeparatorControl(DateTime date)
 		{
 			Date = date;
-			// 余白込みの高さを 4 の倍数 (8 + 18 + 6 = 32) に固定し、拡大率による端数でスクロール位置がずれないようにする。
-			Margin = new Thickness(0, 8, 0, 6);
+			// 上端に固定表示する日付ヘッダーと同じ高さ・枠線幅にして、日付の文字位置を完全に一致させる。
+			// 区切りが上端に達した瞬間にヘッダーへ切り替わっても、日付が上下にずれて見えないようにするため。
+			// 余白込みの高さは 4 の倍数 (4 + 28 = 32) にし、拡大率による端数でスクロール位置がずれないようにする。
+			Margin = new Thickness(0, 4, 0, 0);
 			Padding = new Thickness(2, 0, 2, 0);
-			Height = 18;
+			Height = HistoryStickyDateHeaderControl.HeaderHeight;
+			BorderThickness = new Thickness(0, 0, 0, 1);
+			BorderBrush = Brushes.Transparent;
 			Focusable = false;
 			var label = new TextBlock
 			{
@@ -2429,12 +2433,14 @@ internal sealed class ClipboardHistoryWindow : Window
 
 	private sealed class HistoryStickyDateHeaderControl : Border
 	{
+		public const double HeaderHeight = 28;
+
 		private readonly TextBlock _label;
 		private DateTime? _date;
 
 		public HistoryStickyDateHeaderControl()
 		{
-			Height = 28;
+			Height = HeaderHeight;
 			Padding = new Thickness(2, 0, 2, 0);
 			Focusable = false;
 			IsHitTestVisible = false;
