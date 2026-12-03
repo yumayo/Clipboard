@@ -170,6 +170,7 @@ internal sealed class ClipboardHistoryWindow : Window
 			Margin = new Thickness(10, 12, 10, 12)
 		};
 		_listPanel.SizeChanged += (_, _) => RequestStickyDateHeaderUpdate();
+		_listPanel.RequestBringIntoView += OnListPanelRequestBringIntoView;
 
 		_scrollViewer = new ScrollViewer
 		{
@@ -569,6 +570,59 @@ internal sealed class ClipboardHistoryWindow : Window
 			? visibleSeparators[activeIndex + 1].Top
 			: double.PositiveInfinity;
 		_stickyDateHeaderTransform.Y = Math.Min(0, nextSeparatorTop - stickyTop - _stickyDateHeader.Height);
+	}
+
+	private void OnListPanelRequestBringIntoView(object sender, RequestBringIntoViewEventArgs e)
+	{
+		if (e.TargetObject is not HistoryItemControl item)
+		{
+			return;
+		}
+
+		if (ScrollHistoryItemIntoView(item))
+		{
+			e.Handled = true;
+		}
+	}
+
+	// 標準の BringIntoView は上端に重なって表示される日付ヘッダーを考慮しないため、
+	// 上方向へ移動したときにカードの上部がヘッダーの下に隠れてしまう。ヘッダーの高さ分を避けてスクロールする。
+	private bool ScrollHistoryItemIntoView(HistoryItemControl item)
+	{
+		if (!_scrollViewer.IsLoaded || !item.IsLoaded || item.ActualHeight <= 0)
+		{
+			return false;
+		}
+
+		double top;
+		try
+		{
+			top = item.TransformToAncestor(_scrollViewer).Transform(new Point(0, 0)).Y;
+		}
+		catch (InvalidOperationException)
+		{
+			return false;
+		}
+
+		double bottom = top + item.ActualHeight;
+		double viewportHeight = _scrollViewer.ViewportHeight;
+		double topInset = Math.Min(_stickyDateHeader.Height, Math.Max(0, viewportHeight - item.ActualHeight));
+		double offset = _scrollViewer.VerticalOffset;
+		if (top < topInset)
+		{
+			offset += top - topInset;
+		}
+		else if (bottom > viewportHeight)
+		{
+			offset += bottom - viewportHeight;
+		}
+		else
+		{
+			return true;
+		}
+
+		_scrollViewer.ScrollToVerticalOffset(Math.Max(0, Math.Min(offset, _scrollViewer.ScrollableHeight)));
+		return true;
 	}
 
 	private void UpdateStickyDateHeaderWidth()
