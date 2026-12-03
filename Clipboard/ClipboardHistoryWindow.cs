@@ -566,8 +566,10 @@ internal sealed class ClipboardHistoryWindow : Window
 		_stickyDateHeader.SetDate(visibleSeparators[activeIndex].Separator.Date);
 		_stickyDateHeader.Visibility = Visibility.Visible;
 
+		// 次の日付区切りは上マージンを含めた位置で押し上げる。マージンを含めないと、区切りの直上に
+		// 前の日付ヘッダーの下端 (枠線) が数ピクセル残って線のように見えてしまう。
 		double nextSeparatorTop = activeIndex + 1 < visibleSeparators.Count
-			? visibleSeparators[activeIndex + 1].Top
+			? visibleSeparators[activeIndex + 1].Top - visibleSeparators[activeIndex + 1].Separator.Margin.Top
 			: double.PositiveInfinity;
 		_stickyDateHeaderTransform.Y = Math.Min(0, nextSeparatorTop - stickyTop - _stickyDateHeader.Height);
 	}
