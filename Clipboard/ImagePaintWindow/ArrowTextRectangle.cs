@@ -127,6 +127,9 @@ internal sealed class ArrowTextRectangle : Canvas
 
 	public event EventHandler? TextInputFocused;
 
+	// 枠・リサイズハンドル・矢印をつかんだときに通知する。
+	public event EventHandler? Selected;
+
 	public event EventHandler? Changed;
 
 	public Rect TextRectangleBounds => _textRectangleBounds;
@@ -157,6 +160,8 @@ internal sealed class ArrowTextRectangle : Canvas
 	public Point ArrowTip => _arrowTip;
 
 	public bool IsTextInputEmpty => _textBox.Text.Length == 0;
+
+	public bool IsTextInputFocused => _textBox.IsKeyboardFocusWithin;
 
 	public bool CanUndoTextInput => _textBox.CanUndo || _textBox.Text.Length > 0;
 
@@ -405,6 +410,7 @@ internal sealed class ArrowTextRectangle : Canvas
 
 	private void Rectangle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
 	{
+		Selected?.Invoke(this, EventArgs.Empty);
 		_isDraggingRectangle = true;
 		_isArrowTipCustomized = true;
 		_rectangleDragStartPoint = e.GetPosition(this);
@@ -504,6 +510,7 @@ internal sealed class ArrowTextRectangle : Canvas
 			return;
 		}
 
+		Selected?.Invoke(this, EventArgs.Empty);
 		_isResizingRectangle = true;
 		_isArrowTipCustomized = true;
 		_activeResizeHandle = resizeHandleKind;
@@ -580,6 +587,7 @@ internal sealed class ArrowTextRectangle : Canvas
 
 	private void ArrowHead_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
 	{
+		Selected?.Invoke(this, EventArgs.Empty);
 		_isDraggingArrowTip = true;
 		_isArrowTipCustomized = true;
 		_arrowDragStartPoint = e.GetPosition(this);

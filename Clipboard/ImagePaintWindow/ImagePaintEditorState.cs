@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows;
 using System.Windows.Input;
 
@@ -30,10 +31,39 @@ internal sealed class ImagePaintWorkspaceState
 
 internal sealed class PaintElementHistory
 {
+	// 現在表示している要素を重なり順に保持する。
 	internal List<UIElement> CompletedElements { get; } = new();
 
-	internal List<UIElement> RedoElements { get; } = new();
+	internal List<PaintHistoryAction> UndoActions { get; } = new();
+
+	internal List<PaintHistoryAction> RedoActions { get; } = new();
+
+	// 元に戻す・やり直しで再表示できる、現在は非表示の要素。
+	internal IEnumerable<UIElement> DetachedElements
+	{
+		get
+		{
+			var completedElements = new HashSet<UIElement>(CompletedElements);
+			var detachedElements = new HashSet<UIElement>();
+			foreach (PaintHistoryAction action in UndoActions.Concat(RedoActions))
+			{
+				if (!completedElements.Contains(action.Element) && detachedElements.Add(action.Element))
+				{
+					yield return action.Element;
+				}
+			}
+		}
+	}
 }
+
+internal enum PaintHistoryActionKind
+{
+	Add,
+	Delete
+}
+
+// Indexは削除時のCompletedElements内の位置で、元に戻すときに同じ重なり順へ戻すために使う。
+internal sealed record PaintHistoryAction(PaintHistoryActionKind Kind, UIElement Element, int Index);
 
 internal sealed class PaintToolState
 {

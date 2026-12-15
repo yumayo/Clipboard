@@ -175,6 +175,11 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 
 			_overlayCanvas.Children.Add(element);
 			_state.History.CompletedElements.Add(element);
+			// 復元した要素も、これまでどおり元に戻すで消せるようにする。
+			_state.History.UndoActions.Add(new PaintHistoryAction(
+				PaintHistoryActionKind.Add,
+				element,
+				_state.History.CompletedElements.Count - 1));
 		}
 	}
 
@@ -537,6 +542,12 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 			HandleUndoRedoShortcut(_state.Tools.ActiveArrowTextRectangle, key, isShiftPressed);
 			e.Handled = true;
 			return;
+		}
+
+		// 文字入力中のDeleteは文字の削除に使う。
+		if (key == Key.Delete && !isTextInputSource && Keyboard.Modifiers == ModifierKeys.None)
+		{
+			if (DeleteActiveElement()) e.Handled = true;
 		}
 	}
 
@@ -1105,28 +1116,27 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 			return;
 		}
 
-		if (_state.History.CompletedElements.Count == 0)
+		if (_state.History.UndoActions.Count == 0)
 		{
 			return;
 		}
 
-		UIElement element = _state.History.CompletedElements[^1];
-		_state.History.CompletedElements.RemoveAt(_state.History.CompletedElements.Count - 1);
-		_overlayCanvas.Children.Remove(element);
-		_state.History.RedoElements.Add(element);
-		if (element is PaintRectangle paintRectangle && ReferenceEquals(_state.Tools.ActivePaintRectangle, paintRectangle))
+		PaintHistoryAction action = _state.History.UndoActions[^1];
+		_state.History.UndoActions.RemoveAt(_state.History.UndoActions.Count - 1);
+		_state.History.RedoActions.Add(action);
+		if (action.Kind == PaintHistoryActionKind.Delete)
 		{
-			SetActivePaintRectangle(null);
+			AttachHistoryElement(action.Element, action.Index);
+			SelectHistoryElement(action.Element, redoTextInput: false);
 		}
-
-		if (element is ArrowTextRectangle arrowTextRectangle && ReferenceEquals(_state.Tools.ActiveArrowTextRectangle, arrowTextRectangle))
+		else
 		{
-			SetActiveArrowTextRectangle(null);
+			DetachHistoryElement(action.Element);
+			FocusCurrentEditableElement();
 		}
 
 		UpdateOutlineNumberLabels();
 		MarkPaintChanged();
-		FocusCurrentEditableElement();
 		PreserveScrollOffset(TrimWorkspaceToContent);
 	}
 
@@ -1138,18 +1148,104 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 			return;
 		}
 
-		if (_state.History.RedoElements.Count == 0)
+		if (_state.History.RedoActions.Count == 0)
 		{
 			return;
 		}
 
-		UIElement element = _state.History.RedoElements[^1];
-		_state.History.RedoElements.RemoveAt(_state.History.RedoElements.Count - 1);
-		UpdateElementEditingAvailability(element);
-		_overlayCanvas.Children.Add(element);
-		_state.History.CompletedElements.Add(element);
-		PreserveScrollOffsetIfChanged(() => EnsureCanvasContainsElement(element));
+		PaintHistoryAction action = _state.History.RedoActions[^1];
+		_state.History.RedoActions.RemoveAt(_state.History.RedoActions.Count - 1);
+		_state.History.UndoActions.Add(action);
+		if (action.Kind == PaintHistoryActionKind.Delete)
+		{
+			DetachHistoryElement(action.Element);
+			UpdateOutlineNumberLabels();
+			SetActivePaintRectangle(null);
+			SetActiveArrowTextRectangle(null);
+			FocusPaintSurface();
+		}
+		else
+		{
+			AttachHistoryElement(action.Element, _state.History.CompletedElements.Count);
+			UpdateOutlineNumberLabels();
+			SelectHistoryElement(action.Element, redoTextInput: true);
+		}
+
+		MarkPaintChanged();
+		PreserveScrollOffset(TrimWorkspaceToContent);
+	}
+
+	private bool DeleteActiveElement()
+	{
+		if (_state.Drag.Element != null)
+		{
+			return false;
+		}
+
+		UIElement? element = (UIElement?)_state.Tools.ActivePaintRectangle ?? _state.Tools.ActiveArrowTextRectangle;
+		// 移動・リサイズ中に外すとマウスキャプチャを失い、元に戻した後もドラッグ状態が残るため削除しない。
+		if (element == null || element.IsMouseCaptureWithin)
+		{
+			return false;
+		}
+
+		int index = _state.History.CompletedElements.IndexOf(element);
+		if (index < 0)
+		{
+			return false;
+		}
+
+		DetachHistoryElement(element);
+		_state.History.UndoActions.Add(new PaintHistoryAction(PaintHistoryActionKind.Delete, element, index));
+		_state.History.RedoActions.Clear();
+		SetActivePaintRectangle(null);
+		SetActiveArrowTextRectangle(null);
 		UpdateOutlineNumberLabels();
+		MarkPaintChanged();
+		FocusPaintSurface();
+		PreserveScrollOffset(TrimWorkspaceToContent);
+		return true;
+	}
+
+	private void AttachHistoryElement(UIElement element, int index)
+	{
+		List<UIElement> completedElements = _state.History.CompletedElements;
+		index = Math.Clamp(index, 0, completedElements.Count);
+		UpdateElementEditingAvailability(element);
+		// 重なり順を保つため、後ろに続く要素の直前へ戻す。
+		int canvasIndex = index < completedElements.Count
+			? _overlayCanvas.Children.IndexOf(completedElements[index])
+			: -1;
+		if (canvasIndex >= 0)
+		{
+			_overlayCanvas.Children.Insert(canvasIndex, element);
+		}
+		else
+		{
+			_overlayCanvas.Children.Add(element);
+		}
+
+		completedElements.Insert(index, element);
+		PreserveScrollOffsetIfChanged(() => EnsureCanvasContainsElement(element));
+	}
+
+	private void DetachHistoryElement(UIElement element)
+	{
+		_state.History.CompletedElements.Remove(element);
+		_overlayCanvas.Children.Remove(element);
+		if (element is PaintRectangle paintRectangle && ReferenceEquals(_state.Tools.ActivePaintRectangle, paintRectangle))
+		{
+			SetActivePaintRectangle(null);
+		}
+
+		if (element is ArrowTextRectangle arrowTextRectangle && ReferenceEquals(_state.Tools.ActiveArrowTextRectangle, arrowTextRectangle))
+		{
+			SetActiveArrowTextRectangle(null);
+		}
+	}
+
+	private void SelectHistoryElement(UIElement element, bool redoTextInput)
+	{
 		if (element is PaintRectangle paintRectangle)
 		{
 			SetActivePaintRectangle(paintRectangle);
@@ -1159,7 +1255,7 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 		{
 			SetActiveArrowTextRectangle(arrowTextRectangle);
 			FocusArrowTextInput(arrowTextRectangle);
-			if (arrowTextRectangle.CanRedoTextInput)
+			if (redoTextInput && arrowTextRectangle.CanRedoTextInput)
 			{
 				arrowTextRectangle.RedoTextInput();
 			}
@@ -1168,9 +1264,6 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 		{
 			FocusPaintSurface();
 		}
-
-		MarkPaintChanged();
-		PreserveScrollOffset(TrimWorkspaceToContent);
 	}
 
 	private void PaintRectangle_Focused(object? sender, EventArgs e)
@@ -1220,6 +1313,23 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 		{
 			SetActiveArrowTextRectangle(arrowTextRectangle);
 		}
+	}
+
+	// 枠や矢印をつかんだときは要素を選択し、文字入力中でなければDeleteで削除できるようにする。
+	private void ArrowTextRectangle_Selected(object? sender, EventArgs e)
+	{
+		if (sender is not ArrowTextRectangle arrowTextRectangle)
+		{
+			return;
+		}
+
+		// 設定欄のフォーカス喪失で入力値が新しい選択要素へ適用されないよう、先にフォーカスを移す。
+		if (!arrowTextRectangle.IsTextInputFocused)
+		{
+			FocusPaintSurface();
+		}
+
+		SetActiveArrowTextRectangle(arrowTextRectangle);
 	}
 
 	private void FocusCurrentEditableElement()
@@ -1433,7 +1543,7 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 			ShiftPaintElementContent(element, offsetX, offsetY);
 		}
 
-		foreach (UIElement element in _state.History.RedoElements)
+		foreach (UIElement element in _state.History.DetachedElements)
 		{
 			ShiftPaintElementContent(element, offsetX, offsetY);
 		}
@@ -1547,7 +1657,7 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 			SetPaintElementCanvasSize(element, roundedWidth, roundedHeight);
 		}
 
-		foreach (UIElement element in _state.History.RedoElements)
+		foreach (UIElement element in _state.History.DetachedElements)
 		{
 			SetPaintElementCanvasSize(element, roundedWidth, roundedHeight);
 		}
@@ -1582,7 +1692,11 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 		if (IsDrawableElement(element))
 		{
 			_state.History.CompletedElements.Add(element);
-			_state.History.RedoElements.Clear();
+			_state.History.UndoActions.Add(new PaintHistoryAction(
+				PaintHistoryActionKind.Add,
+				element,
+				_state.History.CompletedElements.Count - 1));
+			_state.History.RedoActions.Clear();
 			UpdateOutlineNumberLabels();
 			MarkPaintChanged();
 			if (focusTextInput && element is PaintRectangle paintRectangle)
@@ -1938,6 +2052,7 @@ internal sealed class ImagePaintEditor : UserControl, IDisposable
 	{
 		UpdateElementEditingAvailability(arrowTextRectangle);
 		arrowTextRectangle.TextInputFocused += ArrowTextRectangle_TextInputFocused;
+		arrowTextRectangle.Selected += ArrowTextRectangle_Selected;
 		arrowTextRectangle.Changed += ArrowTextRectangle_Changed;
 	}
 
