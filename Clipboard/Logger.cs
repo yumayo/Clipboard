@@ -18,21 +18,36 @@ public class Logger
 
 	public static void Setup()
 	{
-		var logDirectory = Path.Combine(Directory.GetCurrentDirectory(), "log");
-		var logName = LogName + ".log";
-		var path = Path.Join(logDirectory, logName);
-
-		var directoryName = Path.GetDirectoryName(path);
-		if (!Directory.Exists(directoryName))
+		// ログイン時起動ではカレントディレクトリがC:\Windows\System32になるため、実行ファイルの場所を基準にする。
+		// 実行ファイルの場所へ書き込めない場合は保存先フォルダーを使い、どちらも使えなくても起動は継続する。
+		string[] logDirectories =
 		{
-			Directory.CreateDirectory(directoryName!);
+			Path.Combine(AppContext.BaseDirectory, "log"),
+			Path.Combine(ClipboardSettings.ApplicationDirectoryPath, "log")
+		};
+		foreach (string logDirectory in logDirectories)
+		{
+			// APPDATAを取得できない環境では相対パスになり、カレントディレクトリを基準にしてしまうため使わない。
+			if (!Path.IsPathFullyQualified(logDirectory))
+			{
+				continue;
+			}
+
+			try
+			{
+				Directory.CreateDirectory(logDirectory);
+				var streamWriter = File.AppendText(Path.Join(logDirectory, LogName + ".log"));
+				var textWriterSynchronized = TextWriter.Synchronized(streamWriter);
+
+				_singleton?._textWriterSynchronized.Dispose();
+				_singleton = new Logger(textWriterSynchronized);
+				return;
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+			{
+				// 次の候補へ切り替える。
+			}
 		}
-
-		var streamWriter = File.AppendText(path);
-		var textWriterSynchronized = TextWriter.Synchronized(streamWriter);
-
-		_singleton?._textWriterSynchronized.Dispose();
-		_singleton = new Logger(textWriterSynchronized);
 	}
 
 	public static void Debug(object message)
