@@ -381,6 +381,7 @@ internal static class ClipboardDatabase
 		lock (Sync)
 		{
 			using var connection = OpenConnection();
+			using var cancellationHandler = InstallCancellationHandler(connection, cancellationToken);
 			using var command = connection.CreateCommand();
 			command.CommandText = ClipboardGalleryHistoryQuery.Create(beforeId.HasValue);
 			AddParameter(command, "$image_kind", (int)ClipboardHistoryKind.Image);
@@ -392,15 +393,7 @@ internal static class ClipboardDatabase
 
 			AddParameter(command, "$limit", maxEntryCount);
 
-			var entries = new List<ClipboardHistorySummary>();
-			using var reader = command.ExecuteReader();
-			while (reader.Read())
-			{
-				cancellationToken.ThrowIfCancellationRequested();
-				entries.Add(ReadHistorySummary(reader));
-			}
-
-			return entries;
+			return ReadHistorySummaries(command, cancellationToken);
 		}
 	}
 
@@ -420,6 +413,7 @@ internal static class ClipboardDatabase
 		lock (Sync)
 		{
 			using var connection = OpenConnection();
+			using var cancellationHandler = InstallCancellationHandler(connection, cancellationToken);
 			using var command = connection.CreateCommand();
 			command.CommandText = CreateHistorySummariesSql(searchTerms, beforeId.HasValue, maxEntryCount.HasValue);
 			if (beforeId.HasValue)
@@ -435,15 +429,7 @@ internal static class ClipboardDatabase
 				AddParameter(command, "$limit", maxEntryCount.Value);
 			}
 
-			var entries = new List<ClipboardHistorySummary>();
-			using var reader = command.ExecuteReader();
-			while (reader.Read())
-			{
-				cancellationToken.ThrowIfCancellationRequested();
-				entries.Add(ReadHistorySummary(reader));
-			}
-
-			return entries;
+			return ReadHistorySummaries(command, cancellationToken);
 		}
 	}
 
@@ -845,6 +831,75 @@ internal static class ClipboardDatabase
 		command.CommandText = "DELETE FROM clipboard_image_objects WHERE oid = $oid;";
 		AddParameter(command, "$oid", oid);
 		command.ExecuteNonQuery();
+	}
+
+	private static List<ClipboardHistorySummary> ReadHistorySummaries(SqliteCommand command, CancellationToken cancellationToken)
+	{
+		try
+		{
+			var entries = new List<ClipboardHistorySummary>();
+			using var reader = command.ExecuteReader();
+			while (reader.Read())
+			{
+				cancellationToken.ThrowIfCancellationRequested();
+				entries.Add(ReadHistorySummary(reader));
+			}
+
+			return entries;
+		}
+		catch (SqliteException ex) when (ex.SqliteErrorCode == SQLitePCL.raw.SQLITE_INTERRUPT && cancellationToken.IsCancellationRequested)
+		{
+			throw new OperationCanceledException(cancellationToken);
+		}
+	}
+
+	private static IDisposable InstallCancellationHandler(SqliteConnection connection, CancellationToken cancellationToken)
+	{
+		// 検索のLIKEは一致しない行を読み飛ばす間に結果を返さないため、行ごとのキャンセル確認だけでは止まらない。
+		// キャンセルされた検索がロックを持ち続けると、コピー時の保存がその完了まで待たされるため、実行中のSQLを中断する。
+		// SQLite側で定期的にトークンを確認するため、SQLの開始前にキャンセルされた場合も取りこぼさない。
+		return new SqliteCancellationHandler(connection, cancellationToken);
+	}
+
+	private sealed class SqliteCancellationHandler : IDisposable
+	{
+		private const int ProgressHandlerInstructionCount = 1000;
+		private readonly SqliteConnection _connection;
+		private readonly CancellationToken _cancellationToken;
+		// SQLiteへ渡したコールバックがGCで回収されないよう、ハンドラーを外すまで保持する。
+		private readonly SQLitePCL.delegate_progress _onProgress;
+		private bool _disposed;
+
+		public SqliteCancellationHandler(SqliteConnection connection, CancellationToken cancellationToken)
+		{
+			_connection = connection;
+			_cancellationToken = cancellationToken;
+			_onProgress = OnProgress;
+			if (cancellationToken.CanBeCanceled)
+			{
+				SQLitePCL.raw.sqlite3_progress_handler(connection.Handle, ProgressHandlerInstructionCount, _onProgress, null);
+			}
+		}
+
+		private int OnProgress(object userData)
+		{
+			return _cancellationToken.IsCancellationRequested ? 1 : 0;
+		}
+
+		public void Dispose()
+		{
+			if (_disposed)
+			{
+				return;
+			}
+
+			_disposed = true;
+			if (_cancellationToken.CanBeCanceled)
+			{
+				// コネクションはプールで再利用されるため、他の処理へハンドラーを残さない。
+				SQLitePCL.raw.sqlite3_progress_handler(_connection.Handle, 0, null, null);
+			}
+		}
 	}
 
 	private static SqliteConnection OpenConnection()

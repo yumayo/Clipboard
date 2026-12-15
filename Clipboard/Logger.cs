@@ -7,6 +7,9 @@ public class Logger
 {
 	private static Logger? _singleton;
 
+	// 終了処理でログを閉じた後も、別スレッドからの書き込みで例外にならないようにする。
+	private static readonly object Sync = new();
+
 	private static readonly string LogName = "Clipboard";
 
 	private readonly TextWriter _textWriterSynchronized;
@@ -32,8 +35,11 @@ public class Logger
 			var streamWriter = File.AppendText(Path.Join(logDirectory, LogName + ".log"));
 			var textWriterSynchronized = TextWriter.Synchronized(streamWriter);
 
-			_singleton?._textWriterSynchronized.Dispose();
-			_singleton = new Logger(textWriterSynchronized);
+			lock (Sync)
+			{
+				_singleton?._textWriterSynchronized.Dispose();
+				_singleton = new Logger(textWriterSynchronized);
+			}
 		}
 		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
 		{
@@ -43,22 +49,37 @@ public class Logger
 
 	public static void Debug(object message)
 	{
-		_singleton?.InternalLog("DEBUG", message);
+		Write("DEBUG", message);
 	}
 
 	public static void Info(object message)
 	{
-		_singleton?.InternalLog(" INFO", message);
+		Write(" INFO", message);
 	}
 
 	public static void Warning(object message)
 	{
-		_singleton?.InternalLog(" WARN", message);
+		Write(" WARN", message);
 	}
 
 	public static void Error(Exception? exception, object message)
 	{
-		_singleton?.InternalLog("ERROR", message, exception);
+		Write("ERROR", message, exception);
+	}
+
+	private static void Write(string type, object message, Exception? exception = null)
+	{
+		lock (Sync)
+		{
+			try
+			{
+				_singleton?.InternalLog(type, message, exception);
+			}
+			catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+			{
+				// ログを書けなくても処理は継続する。
+			}
+		}
 	}
 
 	private void InternalLog(string type, object message, Exception? exception = null)
@@ -82,6 +103,10 @@ public class Logger
 
 	public static void Close()
 	{
-		_singleton?._textWriterSynchronized.Dispose();
+		lock (Sync)
+		{
+			_singleton?._textWriterSynchronized.Dispose();
+			_singleton = null;
+		}
 	}
 }

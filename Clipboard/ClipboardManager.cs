@@ -65,7 +65,12 @@ public static class ClipboardManager
 	private static volatile bool _historyWindowVisible = false;
 	private static volatile bool _imageGalleryWindowVisible = false;
 
+	// 履歴保存キューのスレッドだけが読み書きする。リセットもキュー経由で行い、保存との順序を保つ。
 	private static string _lastSavedContent = string.Empty;
+	private static ClipboardHistorySaveQueue? _saveQueue;
+	// これより時間がかかったコピーは、重くなる原因を調べられるよう内訳をログに残す。
+	private const long SlowClipboardCaptureMilliseconds = 500;
+	private static readonly TimeSpan SaveQueueStopTimeout = TimeSpan.FromSeconds(5);
 
 	// ホットキー押下時に貼り付け先でフォーカスを持っていた子ウィンドウ。
 	// 前面化だけではアプリによって別のペイン（ターミナル等）へフォーカスが戻るため、貼り付け前に復元する。
@@ -73,6 +78,7 @@ public static class ClipboardManager
 
 	public static void Start()
 	{
+		_saveQueue = new ClipboardHistorySaveQueue();
 		_monitorWindow = new ClipboardMonitorWindow();
 
 		_proc = HookCallback;
@@ -109,6 +115,9 @@ public static class ClipboardManager
 		_previewWindow?.Close();
 		_previewWindow = null;
 		EndStacking();
+
+		_saveQueue?.Stop(SaveQueueStopTimeout);
+		_saveQueue = null;
 	}
 
 	public static string GetSaveDirectoryPath()
@@ -186,7 +195,7 @@ public static class ClipboardManager
 		byte[] bytes = ImagePaintImageFactory.EncodePng(image);
 		ClipboardDatabase.UpdatePaintImageHistory(historyId, bytes, paintStateJson);
 		// 元の内容を再び外部でコピーした場合は、更新前の内容との重複扱いにしない。
-		_lastSavedContent = string.Empty;
+		ResetLastSavedContent();
 		CopyImageToClipboard(image);
 		Logger.Info($"ClipboardManager: 元の画像履歴の編集内容を更新しました。Id={historyId} Size={bytes.Length}");
 	}
@@ -486,7 +495,10 @@ public static class ClipboardManager
 
 	private static void CaptureAndSaveClipboard()
 	{
+		// クリップボードの読み取りはUIスレッド（STA）で行い、重い保存処理は保存キューへ回す。
+		var stopwatch = Stopwatch.StartNew();
 		var (sequence, bytes, kind, plainText) = ReadClipboardSnapshot();
+		long readMilliseconds = stopwatch.ElapsedMilliseconds;
 		if (bytes.Length == 0 || kind == ClipboardHistoryKind.Unknown)
 		{
 			return;
@@ -512,7 +524,32 @@ public static class ClipboardManager
 			}
 		}
 
+		long uiMilliseconds = stopwatch.ElapsedMilliseconds;
+		if (uiMilliseconds >= SlowClipboardCaptureMilliseconds)
+		{
+			Logger.Warning($"ClipboardManager: クリップボードの読み取りに時間がかかりました。Kind={kind} Size={bytes.Length} PlainTextLength={plainText?.Length ?? 0} ReadMs={readMilliseconds} TotalUiMs={uiMilliseconds}");
+		}
+
+		ClipboardHistorySaveQueue? saveQueue = _saveQueue;
+		if (saveQueue == null)
+		{
+			return;
+		}
+
+		long enqueuedTimestamp = Stopwatch.GetTimestamp();
+		long pendingByteCount = bytes.LongLength + (plainText?.Length ?? 0) * (long)sizeof(char);
+		if (!saveQueue.TryEnqueue(() => SaveCapturedClipboard(bytes, kind, plainText, enqueuedTimestamp), pendingByteCount))
+		{
+			Logger.Warning($"ClipboardManager: 履歴の保存待ちが多すぎるか保存を終了しているため、このコピーは履歴に保存しません。Kind={kind} Size={bytes.Length}");
+		}
+	}
+
+	private static void SaveCapturedClipboard(byte[] bytes, ClipboardHistoryKind kind, string? plainText, long enqueuedTimestamp)
+	{
+		long waitMilliseconds = (long)Stopwatch.GetElapsedTime(enqueuedTimestamp).TotalMilliseconds;
+		var stopwatch = Stopwatch.StartNew();
 		string currentContent = CalculateClipboardContentHash(kind, bytes, plainText);
+		long hashMilliseconds = stopwatch.ElapsedMilliseconds;
 		if (currentContent == _lastSavedContent)
 		{
 			Logger.Debug("ClipboardManager: 前回保存した内容と同じのため、保存をスキップします。");
@@ -532,8 +569,30 @@ public static class ClipboardManager
 		{
 			ClipboardDatabase.InsertHistory(kind, bytes, currentContent, DateTime.Now, plainText: plainText);
 		}
-		Logger.Info($"ClipboardManager: クリップボードの内容をDBに保存しました。Kind={kind} Size={bytes.Length} PlainTextLength={plainText?.Length ?? 0}");
 		_lastSavedContent = currentContent;
+
+		long totalMilliseconds = stopwatch.ElapsedMilliseconds;
+		string message = $"ClipboardManager: クリップボードの内容をDBに保存しました。Kind={kind} Size={bytes.Length} PlainTextLength={plainText?.Length ?? 0}";
+		if (waitMilliseconds + totalMilliseconds >= SlowClipboardCaptureMilliseconds)
+		{
+			// QueueWaitMsが大きい場合は前の保存、InsertMsが大きい場合はDBのロック待ちか画像処理が原因。
+			Logger.Warning($"{message} 保存に時間がかかりました。QueueWaitMs={waitMilliseconds} HashMs={hashMilliseconds} InsertMs={totalMilliseconds - hashMilliseconds}");
+		}
+		else
+		{
+			Logger.Info(message);
+		}
+	}
+
+	private static void ResetLastSavedContent()
+	{
+		// 保存待ちの履歴より後にリセットされるよう、保存キューで実行する。
+		if (_saveQueue?.TryEnqueueControl(() => _lastSavedContent = string.Empty) != true)
+		{
+			// 保存キューが止まっている、または混み合って追加できない場合のみ直接リセットする。
+			Logger.Warning("ClipboardManager: 保存キューに追加できないため、重複判定を直接リセットします。");
+			_lastSavedContent = string.Empty;
+		}
 	}
 
 	private static (uint sequence, byte[] bytes, ClipboardHistoryKind kind, string? plainText) ReadClipboardSnapshot()
