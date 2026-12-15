@@ -802,7 +802,14 @@ public static class ClipboardManager
 	{
 		_isStacking = false;
 		_stackedTexts.Clear();
-		DispatchStackCountAction(() => _stackCountWindow?.Hide());
+		// 透明ウィンドウを非表示にして再利用すると、再表示時に前回の件数が描画されたまま残ることがある。
+		// 積み上げごとに件数表示を作り直し、開始時は必ず0件から表示する。
+		DispatchStackCountAction(() =>
+		{
+			ClipboardStackCountWindow? window = _stackCountWindow;
+			_stackCountWindow = null;
+			window?.Close();
+		});
 	}
 
 	private static void UpdateStackCount()
