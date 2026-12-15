@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Polygon = System.Windows.Shapes.Polygon;
 using Polyline = System.Windows.Shapes.Polyline;
 using Rectangle = System.Windows.Shapes.Rectangle;
@@ -103,7 +104,7 @@ internal sealed class ArrowTextRectangle : Canvas
 			TextWrapping = TextWrapping.Wrap,
 			VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
 		};
-		_textBox.GotKeyboardFocus += (_, _) => TextInputFocused?.Invoke(this, EventArgs.Empty);
+		_textBox.GotKeyboardFocus += TextBox_GotKeyboardFocus;
 		_textBox.TextChanged += TextBox_TextChanged;
 
 		foreach (ResizeHandleKind resizeHandleKind in Enum.GetValues<ResizeHandleKind>())
@@ -319,6 +320,32 @@ internal sealed class ArrowTextRectangle : Canvas
 			_textBox.Text = _redoTextSnapshots.Pop();
 		});
 		_textBox.CaretIndex = _textBox.Text.Length;
+	}
+
+	private void TextBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+	{
+		TextInputFocused?.Invoke(this, EventArgs.Empty);
+		// 描画面からマウス操作中にフォーカスを移すと、IMEが入力欄へ再び関連付けられず
+		// 半角/全角などで切り替えられなくなるため、フォーカスが確定した後に関連付け直す。
+		_textBox.Dispatcher.BeginInvoke(new Action(RefreshInputMethod), DispatcherPriority.Input);
+	}
+
+	private void RefreshInputMethod()
+	{
+		if (!_textBox.IsKeyboardFocused || _textBox.IsReadOnly)
+		{
+			return;
+		}
+
+		try
+		{
+			InputMethod.SetIsInputMethodEnabled(_textBox, false);
+			InputMethod.SetIsInputMethodEnabled(_textBox, true);
+		}
+		catch (Exception ex) when (ex is InvalidOperationException || ex is System.Runtime.InteropServices.COMException)
+		{
+			Logger.Debug($"ArrowTextRectangle: 文字入力欄のIMEの再関連付けに失敗しました。{ex.Message}");
+		}
 	}
 
 	private void TextBox_TextChanged(object sender, TextChangedEventArgs e)
