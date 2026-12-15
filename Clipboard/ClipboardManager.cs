@@ -59,11 +59,26 @@ public static class ClipboardManager
 	private static bool _swallowWinCKeyUp = false;
 	private static bool _swallowWinBKeyUp = false;
 	private static bool _swallowWinFKeyUp = false;
+	private static bool _swallowWinDKeyUp = false;
 	private static int _suppressedWinKeyCode = 0;
 	private static uint _hookThreadId = 0;
 	private static int _historyConsumedKeyUpCode = 0;
 	private static volatile bool _historyWindowVisible = false;
 	private static volatile bool _imageGalleryWindowVisible = false;
+	// Win+Dで一時的に無効にしている間は、Win+D以外のキーを横取りせず、履歴も記録しない。
+	// キーボードフックはこの値で即座に動作を切り替え、ウィンドウやホットキーの後始末はUIスレッドで行う。
+	private static volatile bool _isTemporarilyDisabled = false;
+	// 有効に戻した時点のクリップボードは無効中にコピーした内容の可能性があるため、その内容は記録しない。
+	// 変更通知の処理が遅れて有効化後に届いても、コピーした時点の状態で判断できるようシーケンス番号で比較する。
+	private static volatile uint _clipboardSequenceAtEnable = 0;
+	private static volatile bool _hasClipboardSequenceAtEnable = false;
+	// 無効中にWindowsへ渡したWinキー。有効に戻した後も、離すまではWindowsへ渡し続ける。
+	private static int _passedThroughWinKeyCode = 0;
+
+	/// <summary>一時的な無効状態が変わったときにUIスレッドで通知する。引数は無効になったかどうか。</summary>
+	public static event EventHandler<bool>? TemporarilyDisabledChanged;
+
+	public static bool IsTemporarilyDisabled => _isTemporarilyDisabled;
 
 	// 履歴保存キューのスレッドだけが読み書きする。リセットもキュー経由で行い、保存との順序を保つ。
 	private static string _lastSavedContent = string.Empty;
@@ -128,6 +143,69 @@ public static class ClipboardManager
 	public static void ShowHistoryWindow()
 	{
 		ShowHistoryFromHotKey();
+	}
+
+	/// <summary>一時的な無効状態を切り替える。タスクトレイのメニューなど、UIスレッドから呼び出す。</summary>
+	public static void SetTemporarilyDisabled(bool disabled)
+	{
+		if (_isTemporarilyDisabled == disabled)
+		{
+			return;
+		}
+
+		UpdateTemporarilyDisabledFlag(disabled);
+		DispatchToUi(() => ApplyTemporarilyDisabledState(disabled));
+	}
+
+	private static void ToggleTemporarilyDisabledFromHotKey()
+	{
+		bool disabled = !_isTemporarilyDisabled;
+		UpdateTemporarilyDisabledFlag(disabled);
+		DispatchToUi(() => ApplyTemporarilyDisabledState(disabled));
+	}
+
+	private static void UpdateTemporarilyDisabledFlag(bool disabled)
+	{
+		if (!disabled)
+		{
+			// フラグを戻す前に記録し、有効化直後に処理される変更通知でも無効中の内容を保存しないようにする。
+			_clipboardSequenceAtEnable = NativeMethods.GetClipboardSequenceNumber();
+			_hasClipboardSequenceAtEnable = true;
+		}
+
+		_isTemporarilyDisabled = disabled;
+	}
+
+	private static bool IsClipboardRecordingSuppressed(uint sequence)
+	{
+		return _isTemporarilyDisabled ||
+			(_hasClipboardSequenceAtEnable && sequence == _clipboardSequenceAtEnable);
+	}
+
+	private static void ApplyTemporarilyDisabledState(bool disabled)
+	{
+		// 連続して切り替えた場合は、古い通知を捨てて最新の状態だけを反映する。
+		if (_isTemporarilyDisabled != disabled || _monitorWindow == null)
+		{
+			return;
+		}
+
+		if (disabled)
+		{
+			EndStacking();
+			_historyWindow?.HideFromKeyboard();
+			_imageGalleryWindow?.HideFromKeyboard();
+			_previewWindow?.Close();
+		}
+		else
+		{
+			// 無効中のコピーと同じ内容を再コピーした場合も、有効化後の履歴に残す。
+			ResetLastSavedContent();
+		}
+
+		_monitorWindow.SetHotKeysEnabled(!disabled);
+		Logger.Info($"ClipboardManager: 一時的な無効状態を変更しました。Disabled={disabled}");
+		TemporarilyDisabledChanged?.Invoke(null, disabled);
 	}
 
 	public static bool PasteHistoryEntry(long historyId, IntPtr targetWindow, bool preferPlainTextPaste = false)
@@ -270,6 +348,8 @@ public static class ClipboardManager
 		_swallowWinCKeyUp = false;
 		_swallowWinBKeyUp = false;
 		_swallowWinFKeyUp = false;
+		_swallowWinDKeyUp = false;
+		_passedThroughWinKeyCode = 0;
 	}
 
 	private static void KeyboardHookThreadMain()
@@ -323,6 +403,8 @@ public static class ClipboardManager
 			_swallowWinCKeyUp = false;
 			_swallowWinBKeyUp = false;
 			_swallowWinFKeyUp = false;
+			_swallowWinDKeyUp = false;
+			_passedThroughWinKeyCode = 0;
 		}
 	}
 
@@ -345,13 +427,16 @@ public static class ClipboardManager
 			if (isKeyDown && ((vkCode == NativeMethods.VK_V && _swallowWinVKeyUp) ||
 				(vkCode == NativeMethods.VK_C && _swallowWinCKeyUp) ||
 				(vkCode == NativeMethods.VK_B && _swallowWinBKeyUp) ||
-				(vkCode == NativeMethods.VK_F && _swallowWinFKeyUp)))
+				(vkCode == NativeMethods.VK_F && _swallowWinFKeyUp) ||
+				(vkCode == NativeMethods.VK_D && _swallowWinDKeyUp)))
 			{
 				return (IntPtr)1;
 			}
 
+			bool isTemporarilyDisabled = _isTemporarilyDisabled;
+
 			// 積み上げ中のCtrl+Vは、元のVを渡さずに積み上げた内容を連結して貼り付ける。
-			if (isKeyDown && _isStacking && vkCode == NativeMethods.VK_V && !_swallowWinVKeyUp &&
+			if (isKeyDown && !isTemporarilyDisabled && _isStacking && vkCode == NativeMethods.VK_V && !_swallowWinVKeyUp &&
 				IsKeyDown(NativeMethods.VK_CONTROL) && !IsKeyDown(NativeMethods.VK_SHIFT) &&
 				!IsKeyDown(NativeMethods.VK_MENU) && !_winKeySuppressed && !IsPhysicalWindowsKeyDown())
 			{
@@ -360,14 +445,14 @@ public static class ClipboardManager
 				return (IntPtr)1;
 			}
 
-			if (TryHandleVisibleWindowKey(vkCode, isKeyDown, isKeyUp))
+			if (TryHandleVisibleWindowKey(vkCode, isKeyDown, isKeyUp, isTemporarilyDisabled))
 			{
 				return (IntPtr)1;
 			}
 
 			if (isKeyDown)
 			{
-				if (IsWindowsClipboardComboKey(vkCode) && (_winKeySuppressed || IsPhysicalWindowsKeyDown()) &&
+				if (IsWindowsComboKey(vkCode, isTemporarilyDisabled) && (_winKeySuppressed || IsPhysicalWindowsKeyDown()) &&
 					!IsKeyDown(NativeMethods.VK_CONTROL) && !IsKeyDown(NativeMethods.VK_SHIFT) && !IsKeyDown(NativeMethods.VK_MENU))
 				{
 					bool shouldHandleCombo = vkCode switch
@@ -375,6 +460,7 @@ public static class ClipboardManager
 						NativeMethods.VK_C => !_swallowWinCKeyUp,
 						NativeMethods.VK_B => !_swallowWinBKeyUp,
 						NativeMethods.VK_F => !_swallowWinFKeyUp,
+						NativeMethods.VK_D => !_swallowWinDKeyUp,
 						_ => !_swallowWinVKeyUp
 					};
 					if (shouldHandleCombo)
@@ -390,6 +476,10 @@ public static class ClipboardManager
 						else if (vkCode == NativeMethods.VK_F)
 						{
 							_swallowWinFKeyUp = true;
+						}
+						else if (vkCode == NativeMethods.VK_D)
+						{
+							_swallowWinDKeyUp = true;
 						}
 						else
 						{
@@ -414,6 +504,10 @@ public static class ClipboardManager
 						{
 							ShowClipboardPreviewFromHotKey();
 						}
+						else if (vkCode == NativeMethods.VK_D)
+						{
+							ToggleTemporarilyDisabledFromHotKey();
+						}
 						else
 						{
 							HandleWinVFromHotKey();
@@ -423,6 +517,14 @@ public static class ClipboardManager
 					return (IntPtr)1;
 				}
 
+				// 無効中に押し始めたWinは、有効に戻した後のキーリピートも含めて離すまでWindowsへ渡す。
+				if (isWindowsKey && !_winKeySuppressed && (isTemporarilyDisabled || vkCode == _passedThroughWinKeyCode))
+				{
+					_passedThroughWinKeyCode = vkCode;
+					return NativeMethods.CallNextHookEx(_hookID, nCode, wParam, lParam);
+				}
+
+				// 有効中に押し始めたWinは、無効に切り替えた後も離すまで抑止を続ける。
 				if (isWindowsKey)
 				{
 					if (!_winKeySuppressed)
@@ -443,6 +545,11 @@ public static class ClipboardManager
 			{
 				if (isWindowsKey)
 				{
+					if (vkCode == _passedThroughWinKeyCode)
+					{
+						_passedThroughWinKeyCode = 0;
+					}
+
 					if (_winKeySuppressed && vkCode == _suppressedWinKeyCode)
 					{
 						bool shouldOpenStart = !_winComboHandled;
@@ -475,6 +582,11 @@ public static class ClipboardManager
 					_swallowWinFKeyUp = false;
 					return (IntPtr)1;
 				}
+				else if (vkCode == NativeMethods.VK_D && _swallowWinDKeyUp)
+				{
+					_swallowWinDKeyUp = false;
+					return (IntPtr)1;
+				}
 			}
 		}
 
@@ -497,8 +609,19 @@ public static class ClipboardManager
 	{
 		// クリップボードの読み取りはUIスレッド（STA）で行い、重い保存処理は保存キューへ回す。
 		var stopwatch = Stopwatch.StartNew();
+		if (_isTemporarilyDisabled)
+		{
+			return;
+		}
+
 		var (sequence, bytes, kind, plainText) = ReadClipboardSnapshot();
 		long readMilliseconds = stopwatch.ElapsedMilliseconds;
+		// 読み取り中に無効へ切り替えた場合や、無効中にコピーした内容のままの場合は記録しない。
+		if (IsClipboardRecordingSuppressed(sequence))
+		{
+			return;
+		}
+
 		if (bytes.Length == 0 || kind == ClipboardHistoryKind.Unknown)
 		{
 			return;
@@ -1434,12 +1557,18 @@ public static class ClipboardManager
 		return vkCode == NativeMethods.VK_LWIN || vkCode == NativeMethods.VK_RWIN;
 	}
 
-	private static bool TryHandleVisibleWindowKey(int vkCode, bool isKeyDown, bool isKeyUp)
+	private static bool TryHandleVisibleWindowKey(int vkCode, bool isKeyDown, bool isKeyUp, bool isTemporarilyDisabled)
 	{
 		if (isKeyUp && vkCode == _historyConsumedKeyUpCode)
 		{
 			_historyConsumedKeyUpCode = 0;
 			return true;
+		}
+
+		// 無効中は、ウィンドウを閉じる前に押されたキーの後始末以外は横取りしない。
+		if (isTemporarilyDisabled)
+		{
+			return false;
 		}
 
 		// 一度閉じるために使ったEscは、キーを離すまで背後のウィンドウへ渡さない。
@@ -1503,10 +1632,17 @@ public static class ClipboardManager
 		return false;
 	}
 
-	private static bool IsWindowsClipboardComboKey(int vkCode)
+	private static bool IsWindowsComboKey(int vkCode, bool isTemporarilyDisabled)
 	{
-		return vkCode == NativeMethods.VK_V || vkCode == NativeMethods.VK_C ||
-			vkCode == NativeMethods.VK_B || vkCode == NativeMethods.VK_F;
+		if (vkCode == NativeMethods.VK_D)
+		{
+			return true;
+		}
+
+		// 無効中に受け付けるのは、再び有効にするWin+Dだけにする。
+		return !isTemporarilyDisabled &&
+			(vkCode == NativeMethods.VK_V || vkCode == NativeMethods.VK_C ||
+			vkCode == NativeMethods.VK_B || vkCode == NativeMethods.VK_F);
 	}
 
 	private static bool IsHistoryNavigationKey(int vkCode)
@@ -1639,66 +1775,7 @@ public static class ClipboardManager
 			_source.AddHook(WndProc);
 
 			NativeMethods.AddClipboardFormatListener(_source.Handle);
-
-			_registeredWinCHotkey = NativeMethods.RegisterHotKey(
-				_source.Handle,
-				NativeMethods.HOTKEY_ID_WIN_C,
-				NativeMethods.MOD_WIN | NativeMethods.MOD_NOREPEAT,
-				NativeMethods.VK_C);
-
-			if (_registeredWinCHotkey)
-			{
-				Logger.Debug("ClipboardManager: Win+C ホットキーを登録しました。");
-			}
-			else
-			{
-				Logger.Warning($"ClipboardManager: Win+C ホットキー登録に失敗しました。低レベルフックで代替します。Win32Error={Marshal.GetLastWin32Error()}");
-			}
-
-			_registeredWinVHotkey = NativeMethods.RegisterHotKey(
-				_source.Handle,
-				NativeMethods.HOTKEY_ID_WIN_V,
-				NativeMethods.MOD_WIN | NativeMethods.MOD_NOREPEAT,
-				NativeMethods.VK_V);
-
-			if (_registeredWinVHotkey)
-			{
-				Logger.Debug("ClipboardManager: Win+V ホットキーを登録しました。");
-			}
-			else
-			{
-				Logger.Warning($"ClipboardManager: Win+V ホットキー登録に失敗しました。低レベルフックで代替します。Win32Error={Marshal.GetLastWin32Error()}");
-			}
-
-			_registeredWinBHotkey = NativeMethods.RegisterHotKey(
-				_source.Handle,
-				NativeMethods.HOTKEY_ID_WIN_B,
-				NativeMethods.MOD_WIN | NativeMethods.MOD_NOREPEAT,
-				NativeMethods.VK_B);
-
-			if (_registeredWinBHotkey)
-			{
-				Logger.Debug("ClipboardManager: Win+B ホットキーを登録しました。");
-			}
-			else
-			{
-				Logger.Warning($"ClipboardManager: Win+B ホットキー登録に失敗しました。低レベルフックで代替します。Win32Error={Marshal.GetLastWin32Error()}");
-			}
-
-			_registeredWinFHotkey = NativeMethods.RegisterHotKey(
-				_source.Handle,
-				NativeMethods.HOTKEY_ID_WIN_F,
-				NativeMethods.MOD_WIN | NativeMethods.MOD_NOREPEAT,
-				NativeMethods.VK_F);
-
-			if (_registeredWinFHotkey)
-			{
-				Logger.Debug("ClipboardManager: Win+F ホットキーを登録しました。");
-			}
-			else
-			{
-				Logger.Warning($"ClipboardManager: Win+F ホットキー登録に失敗しました。低レベルフックで代替します。Win32Error={Marshal.GetLastWin32Error()}");
-			}
+			RegisterHotKeys();
 		}
 
 		public void Dispose()
@@ -1709,6 +1786,60 @@ public static class ClipboardManager
 			}
 
 			_isDisposed = true;
+			UnregisterHotKeys();
+			NativeMethods.RemoveClipboardFormatListener(_source.Handle);
+			_source.RemoveHook(WndProc);
+			_source.Dispose();
+		}
+
+		/// <summary>無効中はWindows標準のショートカットを使えるよう、登録したホットキーを解除する。</summary>
+		public void SetHotKeysEnabled(bool enabled)
+		{
+			if (_isDisposed)
+			{
+				return;
+			}
+
+			if (enabled)
+			{
+				RegisterHotKeys();
+			}
+			else
+			{
+				UnregisterHotKeys();
+			}
+		}
+
+		private void RegisterHotKeys()
+		{
+			_registeredWinCHotkey = _registeredWinCHotkey || RegisterHotKey(NativeMethods.HOTKEY_ID_WIN_C, NativeMethods.VK_C, "Win+C");
+			_registeredWinVHotkey = _registeredWinVHotkey || RegisterHotKey(NativeMethods.HOTKEY_ID_WIN_V, NativeMethods.VK_V, "Win+V");
+			_registeredWinBHotkey = _registeredWinBHotkey || RegisterHotKey(NativeMethods.HOTKEY_ID_WIN_B, NativeMethods.VK_B, "Win+B");
+			_registeredWinFHotkey = _registeredWinFHotkey || RegisterHotKey(NativeMethods.HOTKEY_ID_WIN_F, NativeMethods.VK_F, "Win+F");
+		}
+
+		private bool RegisterHotKey(int id, int vkCode, string name)
+		{
+			bool registered = NativeMethods.RegisterHotKey(
+				_source.Handle,
+				id,
+				NativeMethods.MOD_WIN | NativeMethods.MOD_NOREPEAT,
+				(uint)vkCode);
+
+			if (registered)
+			{
+				Logger.Debug($"ClipboardManager: {name} ホットキーを登録しました。");
+			}
+			else
+			{
+				Logger.Warning($"ClipboardManager: {name} ホットキー登録に失敗しました。低レベルフックで代替します。Win32Error={Marshal.GetLastWin32Error()}");
+			}
+
+			return registered;
+		}
+
+		private void UnregisterHotKeys()
+		{
 			if (_registeredWinCHotkey)
 			{
 				NativeMethods.UnregisterHotKey(_source.Handle, NativeMethods.HOTKEY_ID_WIN_C);
@@ -1732,14 +1863,17 @@ public static class ClipboardManager
 				NativeMethods.UnregisterHotKey(_source.Handle, NativeMethods.HOTKEY_ID_WIN_F);
 				_registeredWinFHotkey = false;
 			}
-
-			NativeMethods.RemoveClipboardFormatListener(_source.Handle);
-			_source.RemoveHook(WndProc);
-			_source.Dispose();
 		}
 
 		private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
 		{
+			// 解除前に届いていたホットキーは、無効中なので何もしない。
+			if (msg == NativeMethods.WM_HOTKEY && _isTemporarilyDisabled)
+			{
+				handled = true;
+				return IntPtr.Zero;
+			}
+
 			if (msg == NativeMethods.WM_HOTKEY && wParam.ToInt32() == NativeMethods.HOTKEY_ID_WIN_C)
 			{
 				StartStackingFromHotKey();
@@ -1768,7 +1902,7 @@ public static class ClipboardManager
 				return IntPtr.Zero;
 			}
 
-			if (msg == NativeMethods.WM_CLIPBOARDUPDATE)
+			if (msg == NativeMethods.WM_CLIPBOARDUPDATE && !_isTemporarilyDisabled)
 			{
 				SaveClipboardToDatabase();
 			}

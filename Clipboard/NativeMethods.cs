@@ -39,6 +39,7 @@ internal static class NativeMethods
 	public const int VK_ESCAPE = 0x1B;
 	public const int VK_B = 0x42;
 	public const int VK_C = 0x43;
+	public const int VK_D = 0x44;
 	public const int VK_F = 0x46;
 	public const int VK_V = 0x56;
 	public const int VK_CONTROL = 0x11;

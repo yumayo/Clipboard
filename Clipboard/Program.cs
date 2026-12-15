@@ -163,6 +163,8 @@ internal sealed class TrayNotifyIcon : IDisposable
 	private readonly WinForms.NotifyIcon _notifyIcon;
 	private readonly WinForms.ContextMenuStrip _contextMenu;
 	private readonly Icon _icon;
+	private const string NormalText = "クリップボード";
+	private const string DisabledText = "クリップボード（一時的に無効）";
 	private bool _isDisposed;
 
 	public event EventHandler? HistoryRequested;
@@ -179,11 +181,12 @@ internal sealed class TrayNotifyIcon : IDisposable
 		AppTheme.ThemeChanged += AppTheme_ThemeChanged;
 		_notifyIcon = new WinForms.NotifyIcon
 		{
-			Text = "クリップボード",
+			Text = ClipboardManager.IsTemporarilyDisabled ? DisabledText : NormalText,
 			Icon = _icon,
 			ContextMenuStrip = _contextMenu,
 			Visible = true
 		};
+		ClipboardManager.TemporarilyDisabledChanged += ClipboardManager_TemporarilyDisabledChanged;
 	}
 
 	public void Dispose()
@@ -195,6 +198,7 @@ internal sealed class TrayNotifyIcon : IDisposable
 
 		_isDisposed = true;
 		AppTheme.ThemeChanged -= AppTheme_ThemeChanged;
+		ClipboardManager.TemporarilyDisabledChanged -= ClipboardManager_TemporarilyDisabledChanged;
 		_notifyIcon.Visible = false;
 		_notifyIcon.ContextMenuStrip = null;
 		_contextMenu.Close();
@@ -208,6 +212,24 @@ internal sealed class TrayNotifyIcon : IDisposable
 		AppTheme.ApplyContextMenu(_contextMenu);
 	}
 
+	private void ClipboardManager_TemporarilyDisabledChanged(object? sender, bool disabled)
+	{
+		if (_isDisposed)
+		{
+			return;
+		}
+
+		// Win+Dの切り替えは画面に変化がないため、タスクトレイの表示と通知で状態を伝える。
+		_notifyIcon.Text = disabled ? DisabledText : NormalText;
+		_notifyIcon.ShowBalloonTip(
+			2000,
+			"Clipboard",
+			disabled
+				? "一時的に無効にしました。Win + Dで再び有効にできます。"
+				: "有効にしました。",
+			WinForms.ToolTipIcon.Info);
+	}
+
 	private WinForms.ContextMenuStrip CreateContextMenu()
 	{
 		var menu = new WinForms.ContextMenuStrip();
@@ -216,10 +238,18 @@ internal sealed class TrayNotifyIcon : IDisposable
 		menu.Items.Add("保存先を開く", null, (_, _) => InvokeMenuAction("保存先を開く", OpenSaveDirectoryRequested));
 		menu.Items.Add("設定", null, (_, _) => InvokeMenuAction("設定", SettingsRequested));
 
+		var disableItem = new WinForms.ToolStripMenuItem("一時的に無効にする (Win + D)");
+		disableItem.Click += (_, _) => ClipboardManager.SetTemporarilyDisabled(!ClipboardManager.IsTemporarilyDisabled);
+		menu.Items.Add(disableItem);
+
 		var startupItem = new WinForms.ToolStripMenuItem("ログイン時に起動");
 		startupItem.Click += (_, _) => ToggleStartupRegistration(startupItem);
 		menu.Items.Add(startupItem);
-		menu.Opening += (_, _) => startupItem.Checked = StartupRegistration.IsEnabled();
+		menu.Opening += (_, _) =>
+		{
+			startupItem.Checked = StartupRegistration.IsEnabled();
+			disableItem.Checked = ClipboardManager.IsTemporarilyDisabled;
+		};
 
 		menu.Items.Add("ヘルプ", null, (_, _) => InvokeMenuAction("ヘルプ", HelpRequested));
 
