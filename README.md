@@ -1,6 +1,8 @@
 # 説明
-Clipboard.exeはクリップボードの変更通知を受けて、%APPDATA%\yumayo\clipboard.dbに履歴を記録していく常駐アプリケーションです。
-旧バージョンの%APPDATA%\yumayo\clipboard配下の履歴とsettings.jsonは、起動時にSQLiteへ移行されます。
+Clipboard.exeはクリップボードの変更通知を受けて、%APPDATA%\yumayo\Clipboard\clipboard.dbに履歴を記録していく常駐アプリケーションです。
+履歴のDB・画像（image-objects）・ログ（log）は、すべて%APPDATA%\yumayo\Clipboard以下に保存します。
+%APPDATA%\yumayo直下に保存していた以前のclipboard.dbとimage-objectsは、起動時に%APPDATA%\yumayo\Clipboardへ移動します。
+旧バージョンの%APPDATA%\yumayo\clipboard配下の履歴とsettings.jsonは、起動時に%APPDATA%\yumayo\Clipboard\legacyへ移動してからSQLiteへ移行されます。
 Clipboard経由で書き込んだ内容（結合・表形式への変換・画像編集・履歴からの復元）は、新しい履歴には追加しません。
 画像編集では元の履歴の画像と編集状態を更新し、その項目から編集後の画像を貼り付けたり、再編集したりできます。
 複数画像の編集結果は、選択した履歴のうち一覧で先頭の項目に保存します。

@@ -26,8 +26,27 @@ internal static class Program
 		try
 		{
 			AppTheme.Initialize(application);
+			try
+			{
+				ClipboardDataRelocator.RelocateDatabaseAndImages();
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+			{
+				// 移動できないまま起動すると新しい保存先に空のDBを作ってしまうため、起動を中止する。
+				Logger.Error(ex, "Program: 履歴の保存先を移動できませんでした。");
+				MessageBox.Show(
+					$"履歴の保存先を{ClipboardSettings.ApplicationDirectoryPath}へ移動できませんでした。\nClipboardが複数起動していないか確認してください。",
+					"Clipboard", MessageBoxButton.OK, MessageBoxImage.Error);
+				return;
+			}
+
 			ClipboardDatabase.Initialize();
-			if (!MigrationProgressWindow.RunIfNeeded())
+			// 旧ファイルの一部だけを移行して移行済みにしないよう、すべてlegacyへ移動できた場合だけ移行する。
+			if (!ClipboardDataRelocator.RelocateLegacyFilesIfNeeded())
+			{
+				Logger.Warning("Program: 旧ファイルをlegacyへ移動できなかったため、旧データの移行は次回起動時に行います。");
+			}
+			else if (!MigrationProgressWindow.RunIfNeeded())
 			{
 				Logger.Warning("Program: 旧データの移行が完了しないまま起動を継続します。");
 			}

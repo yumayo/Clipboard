@@ -15,12 +15,7 @@ public static class ClipboardSettings
 	private static ClipboardSettingsData _current = new();
 	private static bool _loaded = false;
 
-	public static string BaseDirectoryPath
-	{
-		get => LegacyBaseDirectoryPath;
-	}
-
-	public static string ApplicationDirectoryPath
+	public static string RootDirectoryPath
 	{
 		get
 		{
@@ -29,13 +24,25 @@ public static class ClipboardSettings
 		}
 	}
 
-	public static string LegacyBaseDirectoryPath => Path.Combine(ApplicationDirectoryPath, "clipboard");
-
-	public static string SettingsFilePath => Path.Combine(LegacyBaseDirectoryPath, "settings.json");
+	// アプリが保存するデータは、すべて%APPDATA%\yumayo\Clipboard以下にまとめる。
+	// Windowsでは大文字・小文字を区別しないため、旧バージョンの%APPDATA%\yumayo\clipboardと同じフォルダーになる。
+	public static string ApplicationDirectoryPath => Path.Combine(RootDirectoryPath, "Clipboard");
 
 	public static string DatabaseFilePath => Path.Combine(ApplicationDirectoryPath, "clipboard.db");
 
 	public static string ImageObjectDirectoryPath => Path.Combine(ApplicationDirectoryPath, "image-objects");
+
+	public static string LogDirectoryPath => Path.Combine(ApplicationDirectoryPath, "log");
+
+	// 旧バージョンの履歴ファイルとsettings.jsonは、起動時にここへ移動してからSQLiteへ移行する。
+	public static string LegacyBaseDirectoryPath => Path.Combine(ApplicationDirectoryPath, "legacy");
+
+	public static string SettingsFilePath => Path.Combine(LegacyBaseDirectoryPath, "settings.json");
+
+	// %APPDATA%\yumayo直下に保存していた頃のDBと画像の場所。起動時にApplicationDirectoryPathへ移動する。
+	public static string PreviousDatabaseFilePath => Path.Combine(RootDirectoryPath, "clipboard.db");
+
+	public static string PreviousImageObjectDirectoryPath => Path.Combine(RootDirectoryPath, "image-objects");
 
 	public static string ConcatenationSeparator
 	{

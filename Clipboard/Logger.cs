@@ -18,35 +18,26 @@ public class Logger
 
 	public static void Setup()
 	{
-		// ログイン時起動ではカレントディレクトリがC:\Windows\System32になるため、実行ファイルの場所を基準にする。
-		// 実行ファイルの場所へ書き込めない場合は保存先フォルダーを使い、どちらも使えなくても起動は継続する。
-		string[] logDirectories =
+		// ログイン時起動ではカレントディレクトリがC:\Windows\System32になるため、常に保存先フォルダーを使う。
+		string logDirectory = ClipboardSettings.LogDirectoryPath;
+		// APPDATAを取得できない環境では相対パスになり、カレントディレクトリを基準にしてしまうため使わない。
+		if (!Path.IsPathFullyQualified(logDirectory))
 		{
-			Path.Combine(AppContext.BaseDirectory, "log"),
-			Path.Combine(ClipboardSettings.ApplicationDirectoryPath, "log")
-		};
-		foreach (string logDirectory in logDirectories)
+			return;
+		}
+
+		try
 		{
-			// APPDATAを取得できない環境では相対パスになり、カレントディレクトリを基準にしてしまうため使わない。
-			if (!Path.IsPathFullyQualified(logDirectory))
-			{
-				continue;
-			}
+			Directory.CreateDirectory(logDirectory);
+			var streamWriter = File.AppendText(Path.Join(logDirectory, LogName + ".log"));
+			var textWriterSynchronized = TextWriter.Synchronized(streamWriter);
 
-			try
-			{
-				Directory.CreateDirectory(logDirectory);
-				var streamWriter = File.AppendText(Path.Join(logDirectory, LogName + ".log"));
-				var textWriterSynchronized = TextWriter.Synchronized(streamWriter);
-
-				_singleton?._textWriterSynchronized.Dispose();
-				_singleton = new Logger(textWriterSynchronized);
-				return;
-			}
-			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-			{
-				// 次の候補へ切り替える。
-			}
+			_singleton?._textWriterSynchronized.Dispose();
+			_singleton = new Logger(textWriterSynchronized);
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+		{
+			// ログを書けなくても起動は継続する。
 		}
 	}
 
