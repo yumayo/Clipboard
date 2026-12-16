@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Polygon = System.Windows.Shapes.Polygon;
@@ -14,6 +15,9 @@ namespace Clipboard;
 
 internal sealed class ArrowTextRectangle : Canvas
 {
+	private const int VirtualKeyImeOn = 0x16;
+	private const int VirtualKeyImeOff = 0x1A;
+
 	private double _canvasWidth;
 	private double _canvasHeight;
 	private readonly Rectangle _rectangle;
@@ -43,6 +47,7 @@ internal sealed class ArrowTextRectangle : Canvas
 	private bool _isResizingRectangle;
 	private bool _isApplyingTextHistory;
 	private bool _isEditingChromeVisible = true;
+	private bool _isHandlingImeOnOffKeys;
 
 	public ArrowTextRectangle(double canvasWidth, double canvasHeight, double strokeThickness, double textFontSize)
 	{
@@ -105,6 +110,7 @@ internal sealed class ArrowTextRectangle : Canvas
 			VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
 		};
 		_textBox.GotKeyboardFocus += TextBox_GotKeyboardFocus;
+		_textBox.LostKeyboardFocus += TextBox_LostKeyboardFocus;
 		_textBox.TextChanged += TextBox_TextChanged;
 
 		foreach (ResizeHandleKind resizeHandleKind in Enum.GetValues<ResizeHandleKind>())
@@ -325,6 +331,7 @@ internal sealed class ArrowTextRectangle : Canvas
 	private void TextBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
 	{
 		TextInputFocused?.Invoke(this, EventArgs.Empty);
+		StartImeOnOffKeyHandling();
 		// 描画面からマウス操作中にフォーカスを移すと、IMEが入力欄へ再び関連付けられず
 		// 半角/全角などで切り替えられなくなるため、フォーカスが確定した後に関連付け直す。
 		_textBox.Dispatcher.BeginInvoke(new Action(RefreshInputMethod), DispatcherPriority.Input);
@@ -345,6 +352,77 @@ internal sealed class ArrowTextRectangle : Canvas
 		catch (Exception ex) when (ex is InvalidOperationException || ex is System.Runtime.InteropServices.COMException)
 		{
 			Logger.Debug($"ArrowTextRectangle: 文字入力欄のIMEの再関連付けに失敗しました。{ex.Message}");
+		}
+	}
+
+	private void TextBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+	{
+		StopImeOnOffKeyHandling();
+	}
+
+	// IMEがVK_IME_ON/VK_IME_OFFを処理せずに入力欄へ渡したときだけ、ここでIMEのON/OFFを切り替える。
+	// WPFのKeyにはこれらのキーがなくTSFへ渡せないため、Google日本語入力などでは
+	// F13/F14をVK_IME_ON/VK_IME_OFFに変換するツールで切り替えられないことがある。
+	private void StartImeOnOffKeyHandling()
+	{
+		if (_isHandlingImeOnOffKeys)
+		{
+			return;
+		}
+
+		ComponentDispatcher.ThreadPreprocessMessage += ComponentDispatcher_ThreadPreprocessMessage;
+		_isHandlingImeOnOffKeys = true;
+	}
+
+	private void StopImeOnOffKeyHandling()
+	{
+		if (!_isHandlingImeOnOffKeys)
+		{
+			return;
+		}
+
+		ComponentDispatcher.ThreadPreprocessMessage -= ComponentDispatcher_ThreadPreprocessMessage;
+		_isHandlingImeOnOffKeys = false;
+	}
+
+	private void ComponentDispatcher_ThreadPreprocessMessage(ref MSG msg, ref bool handled)
+	{
+		if (handled || (msg.message != NativeMethods.WM_KEYDOWN && msg.message != NativeMethods.WM_SYSKEYDOWN))
+		{
+			return;
+		}
+
+		int virtualKey = unchecked((int)msg.wParam.ToInt64());
+		if (virtualKey != VirtualKeyImeOn && virtualKey != VirtualKeyImeOff)
+		{
+			return;
+		}
+
+		// フォーカスを失ったまま購読が残っても、他の入力欄やウィンドウのキーは扱わない。
+		if (!_textBox.IsKeyboardFocused)
+		{
+			StopImeOnOffKeyHandling();
+			return;
+		}
+
+		if (_textBox.IsReadOnly ||
+			!InputMethod.GetIsInputMethodEnabled(_textBox) ||
+			PresentationSource.FromVisual(_textBox) is not HwndSource source ||
+			source.Handle != msg.hwnd)
+		{
+			return;
+		}
+
+		try
+		{
+			InputMethod.Current.ImeState = virtualKey == VirtualKeyImeOn
+				? InputMethodState.On
+				: InputMethodState.Off;
+			handled = true;
+		}
+		catch (Exception ex) when (ex is InvalidOperationException || ex is System.Runtime.InteropServices.COMException)
+		{
+			Logger.Debug($"ArrowTextRectangle: 文字入力欄のIMEのON/OFF切り替えに失敗しました。{ex.Message}");
 		}
 	}
 
