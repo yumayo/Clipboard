@@ -75,6 +75,27 @@ Run("再生位置の補正は範囲内の時刻を保ち、負の位置や長さ
 	Equal(TimeSpan.Zero, ClipboardVideoTimeline.ClampPosition(duration, TimeSpan.FromSeconds(-1)));
 });
 
+Run("ギャラリーのサムネイルは表示に足りる最小の解像度で展開する", () =>
+{
+	Equal(300, ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(64, 1));
+	Equal(300, ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(224, 1.25));
+	Equal(600, ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(224, 1.5));
+	Equal(1200, ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(960, 1));
+	Equal(1200, ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(960, 3));
+	Equal(300, ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(224, double.NaN));
+});
+
+Run("ギャラリーは表示範囲と前後1画面分の画像だけを保持する", () =>
+{
+	Equal(0d, ClipboardGalleryThumbnailPolicy.DistanceFromViewport(0, 200, 700));
+	Equal(0d, ClipboardGalleryThumbnailPolicy.DistanceFromViewport(-100, 200, 700));
+	Equal(100d, ClipboardGalleryThumbnailPolicy.DistanceFromViewport(-300, 200, 700));
+	Equal(100d, ClipboardGalleryThumbnailPolicy.DistanceFromViewport(800, 200, 700));
+	Equal(true, ClipboardGalleryThumbnailPolicy.ShouldKeepThumbnail(700, 700));
+	Equal(false, ClipboardGalleryThumbnailPolicy.ShouldKeepThumbnail(701, 700));
+	Equal(false, ClipboardGalleryThumbnailPolicy.ShouldKeepThumbnail(0, 0));
+});
+
 Run("30fpsの隣接コマへ進み、同じコマへ戻る", () =>
 {
 	TimeSpan duration = TimeSpan.FromSeconds(10);

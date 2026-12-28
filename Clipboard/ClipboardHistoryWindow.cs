@@ -16,6 +16,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Shape = System.Windows.Shapes.Shape;
 using ShapePath = System.Windows.Shapes.Path;
 
@@ -218,6 +219,7 @@ internal sealed class ClipboardHistoryWindow : Window
 
 				CancelHistoryLoad();
 				CancelHistoryFilter();
+				Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)(() => ReleaseHiddenContent()));
 			}
 
 			VisibleStateChanged?.Invoke(IsVisible);
@@ -291,6 +293,24 @@ internal sealed class ClipboardHistoryWindow : Window
 		{
 			Hide();
 		}
+	}
+
+	/// <summary>
+	/// 非表示の間は、追加で読み込んだ履歴のサムネイルを保持しない。
+	/// すぐに再表示できるよう、最初の1ページ分に収まる場合はforceを指定したときだけ手放す。
+	/// </summary>
+	public void ReleaseHiddenContent(bool force = false)
+	{
+		if (IsVisible || IsClosed ||
+			(!force && Math.Max(_historyEntries.Count, GetHistoryItems().Count) <= HistoryPageSize))
+		{
+			return;
+		}
+
+		_historyEntries.Clear();
+		_hasLoadedHistory = false;
+		_hasMoreHistory = false;
+		ClearHistoryControls();
 	}
 
 	protected override void OnPreviewKeyDown(KeyEventArgs e)
@@ -819,7 +839,17 @@ internal sealed class ClipboardHistoryWindow : Window
 
 		IntPtr windowHandle = GetWindowHandle();
 		Logger.Debug($"ClipboardHistoryWindow: 履歴画面外がクリックされたため履歴画面を閉じます。Point=({point.X},{point.Y}) Window={FormatHandle(windowHandle)} ClickedWindow={FormatHandle(clickedWindow)}");
-		Hide();
+		try
+		{
+			Hide();
+		}
+		catch (Exception ex)
+		{
+			// マウスフックから例外を出すとプロセスが終了するため、ここで止める。
+			Logger.Error(ex, "ClipboardHistoryWindow: 画面を閉じる処理に失敗しました。");
+			// 閉じられないまま画面外のクリックを遮断し続けないようにする。
+			StopDismissOnOutsideClick();
+		}
 	}
 
 	private static bool IsSameRootWindow(IntPtr window, IntPtr rootWindow)

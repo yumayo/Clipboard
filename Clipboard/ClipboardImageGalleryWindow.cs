@@ -12,6 +12,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Shape = System.Windows.Shapes.Shape;
 using ShapePath = System.Windows.Shapes.Path;
 
@@ -26,9 +27,6 @@ internal sealed class ClipboardImageGalleryWindow : Window
 	private const double MinImageSize = 64;
 	private const double MaxImageSize = 960;
 	private const double ImageSizeStep = 32;
-	private const int GalleryThumbnailMinPixelSize = 600;
-	private const int GalleryDecodeMaxPixelWidth = 1200;
-	private const int GalleryDecodeMaxPixelHeight = 1200;
 	private readonly ScrollViewer _scrollViewer;
 	private readonly WrapPanel _galleryPanel;
 	private readonly Border _selectionFooter;
@@ -49,6 +47,7 @@ internal sealed class ClipboardImageGalleryWindow : Window
 	private bool _hasMoreImages;
 	private bool _allowClose;
 	private bool _suppressOutsideMouseButtonUp;
+	private bool _isThumbnailUpdateQueued;
 	private double _imageSize = DefaultImageSize;
 
 	public ClipboardImageGalleryWindow()
@@ -97,7 +96,12 @@ internal sealed class ClipboardImageGalleryWindow : Window
 			HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
 		};
 		_scrollViewer.SetResourceReference(Control.BackgroundProperty, AppTheme.WindowBackgroundBrushKey);
-		_scrollViewer.ScrollChanged += (_, _) => TryBeginLoadMoreImages();
+		_scrollViewer.ScrollChanged += (_, _) =>
+		{
+			TryBeginLoadMoreImages();
+			RequestThumbnailUpdate();
+		};
+		_scrollViewer.SizeChanged += (_, _) => RequestThumbnailUpdate();
 		_scrollViewer.PreviewMouseWheel += ScrollViewer_PreviewMouseWheel;
 		rootPanel.Children.Add(_scrollViewer);
 
@@ -112,6 +116,8 @@ internal sealed class ClipboardImageGalleryWindow : Window
 				}
 
 				CancelImageLoad();
+				// マウスフックの処理中に非表示になることもあるため、画像の解放は後で行う。
+				Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)ReleaseHiddenContent);
 			}
 
 			VisibleStateChanged?.Invoke(IsVisible);
@@ -166,6 +172,22 @@ internal sealed class ClipboardImageGalleryWindow : Window
 		{
 			Hide();
 		}
+	}
+
+	/// <summary>非表示の間は展開した画像を保持しない。次の表示時に読み込み直す。</summary>
+	public void ReleaseHiddenContent()
+	{
+		if (IsVisible || IsClosed || !_hasLoadedImages)
+		{
+			return;
+		}
+
+		_imageEntries.Clear();
+		_hasLoadedImages = false;
+		_hasMoreImages = false;
+		ClearGalleryControls();
+		// 常駐中はGCがしばらく動かず画像のメモリが残るため、回収を促す。
+		GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
 	}
 
 	protected override void OnPreviewKeyDown(KeyEventArgs e)
@@ -524,6 +546,62 @@ internal sealed class ClipboardImageGalleryWindow : Window
 			item.CheckedChanged += (_, _) => UpdateSelectionFooter();
 			_galleryPanel.Children.Add(item);
 		}
+
+		RequestThumbnailUpdate();
+	}
+
+	private void RequestThumbnailUpdate()
+	{
+		if (_isThumbnailUpdateQueued || Dispatcher.HasShutdownStarted)
+		{
+			return;
+		}
+
+		_isThumbnailUpdateQueued = true;
+		// 項目の位置が決まるよう、レイアウトの完了後に実行する。
+		Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)(() =>
+		{
+			_isThumbnailUpdateQueued = false;
+			UpdateThumbnailsNearViewport();
+		}));
+	}
+
+	private void UpdateThumbnailsNearViewport()
+	{
+		double viewportHeight = _scrollViewer.ViewportHeight;
+		if (!IsVisible || viewportHeight <= 0)
+		{
+			return;
+		}
+
+		int pixelSize = ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(
+			_imageSize, VisualTreeHelper.GetDpi(this).DpiScaleX);
+		var keptItems = new List<(ImageGalleryItemControl Item, double Distance)>();
+		foreach (ImageGalleryItemControl item in GetGalleryItems())
+		{
+			// まだ配置されていない項目は位置が分からないため、次の更新で扱う。
+			if (item.Kind != ClipboardHistoryKind.Image || item.ActualHeight <= 0)
+			{
+				continue;
+			}
+
+			double top = item.TranslatePoint(new Point(0, 0), _scrollViewer).Y;
+			double distance = ClipboardGalleryThumbnailPolicy.DistanceFromViewport(top, item.ActualHeight, viewportHeight);
+			if (ClipboardGalleryThumbnailPolicy.ShouldKeepThumbnail(distance, viewportHeight))
+			{
+				keptItems.Add((item, distance));
+			}
+			else
+			{
+				item.ReleaseThumbnail();
+			}
+		}
+
+		// 見えている項目から先に読み込む。
+		foreach (var (item, _) in keptItems.OrderBy(kept => kept.Distance))
+		{
+			item.RequestThumbnail(pixelSize);
+		}
 	}
 
 	private void PasteEntry(ImageGalleryEntry entry)
@@ -682,9 +760,11 @@ internal sealed class ClipboardImageGalleryWindow : Window
 		_imageEntries.RemoveAll(entry => checkedIdSet.Contains(entry.Id));
 		foreach (ImageGalleryItemControl item in checkedItems)
 		{
+			item.ReleaseThumbnail();
 			_galleryPanel.Children.Remove(item);
 		}
 
+		RequestThumbnailUpdate();
 		UpdateSelectionFooter();
 		if (!GetGalleryItems().Any())
 		{
@@ -730,6 +810,7 @@ internal sealed class ClipboardImageGalleryWindow : Window
 		}
 
 		_galleryPanel.InvalidateMeasure();
+		RequestThumbnailUpdate();
 	}
 
 	private void AddMessage(string text)
@@ -760,6 +841,11 @@ internal sealed class ClipboardImageGalleryWindow : Window
 
 	private void ClearGalleryControls()
 	{
+		foreach (ImageGalleryItemControl item in GetGalleryItems())
+		{
+			item.ReleaseThumbnail();
+		}
+
 		_galleryPanel.Children.Clear();
 		_scrollViewer.ScrollToTop();
 		UpdateSelectionFooter();
@@ -929,7 +1015,17 @@ internal sealed class ClipboardImageGalleryWindow : Window
 
 		IntPtr windowHandle = GetWindowHandle();
 		Logger.Debug($"ClipboardImageGalleryWindow: ギャラリー外がクリックされたため閉じます。Point=({point.X},{point.Y}) Window={FormatHandle(windowHandle)} ClickedWindow={FormatHandle(clickedWindow)}");
-		Hide();
+		try
+		{
+			Hide();
+		}
+		catch (Exception ex)
+		{
+			// マウスフックから例外を出すとプロセスが終了するため、ここで止める。
+			Logger.Error(ex, "ClipboardImageGalleryWindow: 画面を閉じる処理に失敗しました。");
+			// 閉じられないまま画面外のクリックを遮断し続けないようにする。
+			StopDismissOnOutsideClick();
+		}
 	}
 
 	private static bool IsSameRootWindow(IntPtr window, IntPtr rootWindow)
@@ -1122,28 +1218,29 @@ internal sealed class ClipboardImageGalleryWindow : Window
 			PreviewText = missingVideo ? summary.PreviewText + "\n元ファイルが見つかりません" : summary.PreviewText,
 			Thumbnail = summary.Kind == ClipboardHistoryKind.Video
 				? CreateThumbnail(summary.ThumbnailBytes) ?? (videoPath == null ? null : ClipboardVideoMetadata.ReadThumbnail(videoPath))
-				: CreateGalleryThumbnail(summary),
+				: null,
+			// 画像は表示範囲に入ったときに展開する。
+			ThumbnailBytes = summary.Kind == ClipboardHistoryKind.Image ? summary.ThumbnailBytes : null,
 			IsEdited = summary.HasPaintState,
 			VideoPath = videoPath
 		};
 	}
 
-	private static ImageSource? CreateGalleryThumbnail(ClipboardHistorySummary summary)
+	private static ImageSource? CreateGalleryThumbnail(long historyId, byte[]? thumbnailBytes, int pixelSize)
 	{
-		ImageSource? storedThumbnail = CreateThumbnail(summary.ThumbnailBytes);
-		if (IsLargeEnoughGalleryThumbnail(storedThumbnail))
+		ImageSource? storedThumbnail = CreateThumbnail(thumbnailBytes);
+		if (IsLargeEnoughGalleryThumbnail(storedThumbnail, pixelSize))
 		{
 			return storedThumbnail;
 		}
 
-		return CreateThumbnailFromContent(summary.Id) ?? storedThumbnail;
+		return CreateThumbnailFromContent(historyId, pixelSize) ?? storedThumbnail;
 	}
 
-	private static bool IsLargeEnoughGalleryThumbnail(ImageSource? thumbnail)
+	private static bool IsLargeEnoughGalleryThumbnail(ImageSource? thumbnail, int pixelSize)
 	{
 		return thumbnail is BitmapSource bitmap &&
-			(bitmap.PixelWidth >= GalleryThumbnailMinPixelSize ||
-				bitmap.PixelHeight >= GalleryThumbnailMinPixelSize);
+			(bitmap.PixelWidth >= pixelSize || bitmap.PixelHeight >= pixelSize);
 	}
 
 	private static ImageSource? CreateThumbnail(byte[]? bytes)
@@ -1170,7 +1267,7 @@ internal sealed class ClipboardImageGalleryWindow : Window
 		}
 	}
 
-	private static ImageSource? CreateThumbnailFromContent(long historyId)
+	private static ImageSource? CreateThumbnailFromContent(long historyId, int pixelSize)
 	{
 		try
 		{
@@ -1180,7 +1277,7 @@ internal sealed class ClipboardImageGalleryWindow : Window
 				return null;
 			}
 
-			return CreateDecodedImage(content.Bytes, GalleryDecodeMaxPixelWidth, GalleryDecodeMaxPixelHeight);
+			return CreateDecodedImage(content.Bytes, pixelSize, pixelSize);
 		}
 		catch (Exception ex)
 		{
@@ -1284,6 +1381,7 @@ internal sealed class ClipboardImageGalleryWindow : Window
 		public required DateTime CreatedAt { get; init; }
 		public required string PreviewText { get; init; }
 		public ImageSource? Thumbnail { get; init; }
+		public byte[]? ThumbnailBytes { get; init; }
 		public bool IsEdited { get; init; }
 		public string? VideoPath { get; init; }
 	}
@@ -1294,12 +1392,19 @@ internal sealed class ClipboardImageGalleryWindow : Window
 
 	private sealed class ImageGalleryItemControl : Border
 	{
+		// 元画像の展開は一時的に大きなメモリを使うため、同時に行う数を抑える。
+		private static readonly SemaphoreSlim ThumbnailLoadGate = new(2);
+
 		private readonly ImageGalleryEntry _entry;
 		private readonly CheckBox _selectionCheckBox;
 		private readonly Func<bool> _isSelectionModeActive;
 		private ClipboardVideoHoverPlayer? _videoPlayer;
 		private Border? _videoCaption;
 		private bool _isMouseInside;
+		private Image? _thumbnailImage;
+		private int _requestedThumbnailPixelSize;
+		private int _loadedThumbnailPixelSize;
+		private bool _isLoadingThumbnail;
 
 		public ImageGalleryItemControl(
 			ImageGalleryEntry entry,
@@ -1347,6 +1452,68 @@ internal sealed class ClipboardImageGalleryWindow : Window
 		{
 			Width = imageSize;
 			Height = imageSize;
+		}
+
+		/// <summary>指定した解像度以上の画像を表示する。読み込み済みの場合は何もしない。</summary>
+		public async void RequestThumbnail(int pixelSize)
+		{
+			_requestedThumbnailPixelSize = pixelSize;
+			if (_thumbnailImage == null || _isLoadingThumbnail)
+			{
+				return;
+			}
+
+			_isLoadingThumbnail = true;
+			try
+			{
+				// 読み込み中に必要な解像度が上がった場合は、続けて読み込み直す。
+				while (_requestedThumbnailPixelSize > _loadedThumbnailPixelSize)
+				{
+					await ThumbnailLoadGate.WaitAsync();
+					try
+					{
+						// 順番を待つ間に表示範囲から外れた場合は読み込まない。
+						int loadPixelSize = _requestedThumbnailPixelSize;
+						if (loadPixelSize <= _loadedThumbnailPixelSize)
+						{
+							break;
+						}
+
+						ImageSource? thumbnail = await Task.Run(
+							() => CreateGalleryThumbnail(_entry.Id, _entry.ThumbnailBytes, loadPixelSize));
+						if (_requestedThumbnailPixelSize == 0)
+						{
+							break;
+						}
+
+						_thumbnailImage.Source = thumbnail;
+						_loadedThumbnailPixelSize = loadPixelSize;
+					}
+					finally
+					{
+						ThumbnailLoadGate.Release();
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Logger.Error(ex, $"ClipboardImageGalleryWindow: サムネイルを表示できませんでした。Id={_entry.Id}");
+			}
+			finally
+			{
+				_isLoadingThumbnail = false;
+			}
+		}
+
+		/// <summary>展開した画像を手放す。読み込み中の場合は結果を破棄する。</summary>
+		public void ReleaseThumbnail()
+		{
+			_requestedThumbnailPixelSize = 0;
+			_loadedThumbnailPixelSize = 0;
+			if (_thumbnailImage != null)
+			{
+				_thumbnailImage.Source = null;
+			}
 		}
 
 		private void OnItemClicked(MouseButtonEventArgs e)
@@ -1402,10 +1569,14 @@ internal sealed class ClipboardImageGalleryWindow : Window
 			{
 				_videoPlayer = new ClipboardVideoHoverPlayer(entry.VideoPath, entry.Thumbnail);
 			}
+			else
+			{
+				_thumbnailImage = CreateImage();
+			}
 
 			var imageHost = new Border
 			{
-				Child = _videoPlayer ?? (UIElement?)CreateImage(entry.Thumbnail),
+				Child = _videoPlayer ?? (UIElement?)_thumbnailImage,
 				SnapsToDevicePixels = true
 			};
 			imageHost.SetResourceReference(Border.BackgroundProperty, AppTheme.ThumbnailBackgroundBrushKey);
@@ -1449,16 +1620,10 @@ internal sealed class ClipboardImageGalleryWindow : Window
 			return grid;
 		}
 
-		private static Image? CreateImage(ImageSource? source)
+		private static Image CreateImage()
 		{
-			if (source == null)
-			{
-				return null;
-			}
-
 			var image = new Image
 			{
-				Source = source,
 				Stretch = Stretch.Uniform,
 				SnapsToDevicePixels = true
 			};

@@ -10,6 +10,10 @@ namespace Clipboard;
 internal static class Program
 {
 	private static TrayNotifyIcon? _notifyIcon;
+	private static bool _isShowingUnhandledExceptionMessage;
+	private static bool _isReleasingImageMemory;
+	private static long _lastRepeatedExceptionTimestamp;
+	private static readonly TimeSpan RepeatedExceptionInterval = TimeSpan.FromSeconds(5);
 
 	[STAThread]
 	private static void Main()
@@ -83,9 +87,39 @@ internal static class Program
 	{
 		application.DispatcherUnhandledException += (_, e) =>
 		{
-			Logger.Error(e.Exception, "Program: UIスレッドで未処理例外が発生しました。");
-			MessageBox.Show("処理中にエラーが発生しました。ログを確認してください。", "Clipboard", MessageBoxButton.OK, MessageBoxImage.Error);
 			e.Handled = true;
+			// メッセージの表示中も描画は続くため、例外が繰り返されてもメッセージを重ねず、ログと解放も間引く。
+			if (_isShowingUnhandledExceptionMessage)
+			{
+				if (_lastRepeatedExceptionTimestamp != 0 &&
+					Stopwatch.GetElapsedTime(_lastRepeatedExceptionTimestamp) < RepeatedExceptionInterval)
+				{
+					return;
+				}
+
+				_lastRepeatedExceptionTimestamp = Stopwatch.GetTimestamp();
+			}
+
+			Logger.Error(e.Exception, "Program: UIスレッドで未処理例外が発生しました。");
+			if (e.Exception is OutOfMemoryException)
+			{
+				ReleaseImageMemory();
+			}
+
+			if (_isShowingUnhandledExceptionMessage)
+			{
+				return;
+			}
+
+			_isShowingUnhandledExceptionMessage = true;
+			try
+			{
+				MessageBox.Show("処理中にエラーが発生しました。ログを確認してください。", "Clipboard", MessageBoxButton.OK, MessageBoxImage.Error);
+			}
+			finally
+			{
+				_isShowingUnhandledExceptionMessage = false;
+			}
 		};
 
 		AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -105,6 +139,28 @@ internal static class Program
 			Logger.Error(e.Exception, "Program: タスクで未監視の例外が発生しました。");
 			e.SetObserved();
 		};
+	}
+
+	private static void ReleaseImageMemory()
+	{
+		if (_isReleasingImageMemory)
+		{
+			return;
+		}
+
+		_isReleasingImageMemory = true;
+		try
+		{
+			ClipboardManager.ReleaseImageMemory();
+		}
+		catch (Exception ex)
+		{
+			Logger.Error(ex, "Program: メモリ不足時の画像の解放に失敗しました。");
+		}
+		finally
+		{
+			_isReleasingImageMemory = false;
+		}
 	}
 
 	private static void OpenSettings()

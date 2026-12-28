@@ -145,6 +145,30 @@ public static class ClipboardManager
 		ShowHistoryFromHotKey();
 	}
 
+	/// <summary>メモリ不足で描画に失敗したときに、履歴とギャラリーを閉じて画像を手放す。UIスレッドから呼び出す。</summary>
+	public static void ReleaseImageMemory()
+	{
+		// 閉じる処理の描画でも失敗することがあるため、一方の失敗で残りを中断しない。
+		TryRelease(() => _imageGalleryWindow?.HideFromKeyboard());
+		TryRelease(() => _imageGalleryWindow?.ReleaseHiddenContent());
+		TryRelease(() => _historyWindow?.HideFromKeyboard());
+		TryRelease(() => _historyWindow?.ReleaseHiddenContent(force: true));
+		// 画像のメモリはGCで参照が切れた後に解放されるため、すぐに回収する。
+		GC.Collect();
+
+		static void TryRelease(Action action)
+		{
+			try
+			{
+				action();
+			}
+			catch (Exception ex)
+			{
+				Logger.Error(ex, "ClipboardManager: メモリ不足時の画像の解放に失敗しました。");
+			}
+		}
+	}
+
 	/// <summary>一時的な無効状態を切り替える。タスクトレイのメニューなど、UIスレッドから呼び出す。</summary>
 	public static void SetTemporarilyDisabled(bool disabled)
 	{
@@ -357,6 +381,7 @@ public static class ClipboardManager
 		_hookThreadId = NativeMethods.GetCurrentThreadId();
 		NativeMethods.PeekMessage(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
 		_hookDispatcher = Dispatcher.CurrentDispatcher;
+		_hookDispatcher.UnhandledException += HookDispatcher_UnhandledException;
 
 		IntPtr hookID = _proc == null ? IntPtr.Zero : SetHook(_proc);
 		lock (_hookLock)
@@ -405,6 +430,26 @@ public static class ClipboardManager
 			_swallowWinFKeyUp = false;
 			_swallowWinDKeyUp = false;
 			_passedThroughWinKeyCode = 0;
+		}
+	}
+
+	private static void HookDispatcher_UnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+	{
+		// このスレッドでは積み上げ件数も描画しており、ApplicationのDispatcherUnhandledExceptionは届かない。
+		// 件数表示の描画に失敗しても、アプリとキーボードフックは動かし続ける。
+		e.Handled = true;
+		Logger.Error(e.Exception, "ClipboardManager: キーボードフックスレッドで未処理例外が発生しました。");
+
+		// 失敗した件数表示は破棄し、次に件数が変わったときに作り直す。
+		ClipboardStackCountWindow? window = _stackCountWindow;
+		_stackCountWindow = null;
+		try
+		{
+			window?.Close();
+		}
+		catch (Exception ex)
+		{
+			Logger.Error(ex, "ClipboardManager: 積み上げ件数の表示を終了できませんでした。");
 		}
 	}
 
