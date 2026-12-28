@@ -112,6 +112,17 @@ internal static class AppTheme
 
 	public static bool IsDark => _current == AppColorTheme.Dark;
 
+	/// <summary>積み上げ件数の丸数字に使う背景色と文字色。WPFを使わない描画のためGDI+の色で返す。</summary>
+	public static (Drawing.Color Surface, Drawing.Color Text) BadgeColors
+	{
+		get
+		{
+			Palette palette = CurrentPalette;
+			return (Drawing.Color.FromArgb(palette.Surface.R, palette.Surface.G, palette.Surface.B),
+				Drawing.Color.FromArgb(palette.Text.R, palette.Text.G, palette.Text.B));
+		}
+	}
+
 	public static void Initialize(Application application)
 	{
 		if (_isInitialized)

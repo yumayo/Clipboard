@@ -1,160 +1,71 @@
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Interop;
-using System.Windows.Media;
+using System.Windows.Threading;
+using Drawing = System.Drawing;
+using WinForms = System.Windows.Forms;
 
 namespace Clipboard;
 
-internal sealed class ClipboardStackCountWindow : Window
+/// <summary>
+/// 積み上げ件数の丸数字をマウスカーソルの近くに表示する。
+/// マウス・キーボードフックと同じスレッドで動くため、WPFのウィンドウは使わない。
+/// WPFの透過ウィンドウは描画スレッドの完了を待つことがあり、描画が詰まるとフックも止まって
+/// マウス全体が重くなり、フックが解除されて追従も止まる。描画は件数の変更時だけ行い、移動はOSに任せる。
+/// </summary>
+internal sealed class ClipboardStackCountWindow : WinForms.NativeWindow
 {
-	private const double BadgeDiameter = 24;
-	private const double CursorHorizontalOffset = -32;
-	private const double CursorVerticalGap = 4;
-	private readonly TextBlock _countText;
-	private readonly Border _badgeBorder;
+	private const double FontSize = 13;
+	private const double TextMaxSize = 16;
+	private static readonly TimeSpan CorrectionInterval = TimeSpan.FromMilliseconds(100);
+	private static readonly TimeSpan FallbackInterval = TimeSpan.FromMilliseconds(15);
 	private readonly NativeMethods.LowLevelMouseProc _mouseProc;
-	private IntPtr _handle;
+	private readonly DispatcherTimer _positionTimer;
 	private IntPtr _mouseHook;
-	private bool _isTrackingPosition;
-	private NativeMethods.NativePoint? _lastPosition;
-	private Point? _cursorBadgeOffset;
+	private (int X, int Y) _cursorOffset;
+	private int _badgeSize;
+	private (int X, int Y)? _lastPosition;
 
 	public ClipboardStackCountWindow()
 	{
 		_mouseProc = OnMouseHook;
-		Title = "クリップボードの積み上げ件数";
-		WindowStyle = WindowStyle.None;
-		ResizeMode = ResizeMode.NoResize;
-		SizeToContent = SizeToContent.WidthAndHeight;
-		WindowStartupLocation = WindowStartupLocation.Manual;
-		AllowsTransparency = true;
-		Background = Brushes.Transparent;
-		Topmost = true;
-		ShowInTaskbar = false;
-		ShowActivated = false;
-		Focusable = false;
-		IsHitTestVisible = false;
-		UseLayoutRounding = false;
-		SnapsToDevicePixels = false;
-
-		_countText = new TextBlock
-		{
-			FontSize = 13
-		};
-		_countText.SetResourceReference(TextBlock.ForegroundProperty, AppTheme.TextBrushKey);
-		TextOptions.SetTextFormattingMode(_countText, TextFormattingMode.Ideal);
-		TextOptions.SetTextRenderingMode(_countText, TextRenderingMode.Grayscale);
-		_badgeBorder = new Border
-		{
-			Width = BadgeDiameter,
-			Height = BadgeDiameter,
-			CornerRadius = new CornerRadius(BadgeDiameter / 2),
-			BorderThickness = new Thickness(1),
-			Padding = new Thickness(3),
-			// 丸枠と数字を2倍の解像度で描画して縮小し、輪郭を滑らかにする。
-			CacheMode = new BitmapCache
-			{
-				RenderAtScale = 2,
-				EnableClearType = false,
-				SnapsToDevicePixels = false
-			},
-			Child = new Viewbox
-			{
-				Stretch = Stretch.Uniform,
-				StretchDirection = StretchDirection.DownOnly,
-				HorizontalAlignment = HorizontalAlignment.Center,
-				VerticalAlignment = VerticalAlignment.Center,
-				Child = _countText
-			}
-		};
-		_badgeBorder.SetResourceReference(Border.BackgroundProperty, AppTheme.SurfaceBrushKey);
-		_badgeBorder.SetResourceReference(Border.BorderBrushProperty, AppTheme.TextBrushKey);
-		RenderOptions.SetBitmapScalingMode(_badgeBorder, BitmapScalingMode.HighQuality);
-		Content = _badgeBorder;
-
-		IsVisibleChanged += (_, _) =>
-		{
-			if (IsVisible)
-			{
-				StartPositionTracking();
-			}
-			else
-			{
-				StopPositionTracking();
-			}
-		};
-		Closed += (_, _) => StopPositionTracking();
+		// 応答の遅れでフックがOSに解除されても追従が止まらないよう、定期的にも位置を合わせる。
+		_positionTimer = new DispatcherTimer(DispatcherPriority.Normal);
+		_positionTimer.Tick += (_, _) => PositionNearCursor();
 	}
 
 	public void ShowCount(int count)
 	{
-		_countText.Text = count.ToString();
-		if (!IsVisible)
+		if (Handle == IntPtr.Zero)
 		{
-			Show();
+			CreateHandle(new WinForms.CreateParams
+			{
+				Caption = "クリップボードの積み上げ件数",
+				Style = NativeMethods.WS_POPUP,
+				ExStyle = NativeMethods.WS_EX_LAYERED | NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOPMOST |
+					NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE
+			});
 		}
-		UpdateLayout();
-		FitWindowToBadge();
+
+		double scale = GetScale();
+		_badgeSize = ClipboardStackCountPlacement.GetBadgePixelSize(scale);
+		_cursorOffset = ClipboardStackCountPlacement.GetCursorOffset(
+			scale,
+			NativeMethods.GetSystemMetrics(NativeMethods.SM_CXMINTRACK),
+			NativeMethods.GetSystemMetrics(NativeMethods.SM_CYMINTRACK));
+		using (Drawing.Bitmap bitmap = RenderBadge(count.ToString(), _badgeSize, scale))
+		{
+			UpdateLayeredBitmap(bitmap);
+		}
+
 		PositionNearCursor();
+		NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+			NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+		StartPositionTracking();
 	}
 
-	private void FitWindowToBadge()
+	public void Close()
 	{
-		if (_cursorBadgeOffset != null)
-		{
-			return;
-		}
-
-		// 余白を取り除く前の描画位置を保存し、マウスとの相対位置を保つ。
-		Rect badgeBounds = _badgeBorder.TransformToAncestor(this).TransformBounds(new Rect(_badgeBorder.RenderSize));
-		_cursorBadgeOffset = new Point(
-			CursorHorizontalOffset + badgeBounds.Left,
-			badgeBounds.Top - ActualHeight - CursorVerticalGap);
-
-		SizeToContent = SizeToContent.Manual;
-		// OSの最小ウィンドウサイズで余白が増えないよう、上限も丸数字と同じ大きさにする。
-		MinWidth = MaxWidth = Width = BadgeDiameter;
-		MinHeight = MaxHeight = Height = BadgeDiameter;
-		UpdateLayout();
-	}
-
-	protected override void OnSourceInitialized(EventArgs e)
-	{
-		base.OnSourceInitialized(e);
-		_handle = new WindowInteropHelper(this).Handle;
-		int extendedStyle = NativeMethods.GetWindowLong(_handle, NativeMethods.GWL_EXSTYLE);
-		NativeMethods.SetWindowLong(_handle, NativeMethods.GWL_EXSTYLE,
-			extendedStyle | NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOOLWINDOW);
-	}
-
-	private void StartPositionTracking()
-	{
-		if (_isTrackingPosition)
-		{
-			return;
-		}
-
-		_lastPosition = null;
-		_mouseHook = NativeMethods.SetWindowsHookEx(
-			NativeMethods.WH_MOUSE_LL, _mouseProc, NativeMethods.GetModuleHandle(null), 0);
-		if (_mouseHook == IntPtr.Zero)
-		{
-			Logger.Warning($"ClipboardStackCountWindow: マウス移動の監視を開始できないため、描画時の位置更新を使用します。Win32Error={Marshal.GetLastWin32Error()}");
-			CompositionTarget.Rendering += OnRendering;
-		}
-		_isTrackingPosition = true;
-	}
-
-	private void StopPositionTracking()
-	{
-		if (!_isTrackingPosition)
-		{
-			return;
-		}
-
-		_isTrackingPosition = false;
-		CompositionTarget.Rendering -= OnRendering;
+		_positionTimer.Stop();
 		if (_mouseHook != IntPtr.Zero)
 		{
 			if (!NativeMethods.UnhookWindowsHookEx(_mouseHook))
@@ -163,16 +74,37 @@ internal sealed class ClipboardStackCountWindow : Window
 			}
 			_mouseHook = IntPtr.Zero;
 		}
-		_lastPosition = null;
+
+		if (Handle != IntPtr.Zero)
+		{
+			DestroyHandle();
+		}
+	}
+
+	private void StartPositionTracking()
+	{
+		if (_positionTimer.IsEnabled)
+		{
+			return;
+		}
+
+		_mouseHook = NativeMethods.SetWindowsHookEx(
+			NativeMethods.WH_MOUSE_LL, _mouseProc, NativeMethods.GetModuleHandle(null), 0);
+		if (_mouseHook == IntPtr.Zero)
+		{
+			Logger.Warning($"ClipboardStackCountWindow: マウス移動の監視を開始できないため、定期的な位置更新を使用します。Win32Error={Marshal.GetLastWin32Error()}");
+		}
+		_positionTimer.Interval = _mouseHook == IntPtr.Zero ? FallbackInterval : CorrectionInterval;
+		_positionTimer.Start();
 	}
 
 	private IntPtr OnMouseHook(int nCode, IntPtr wParam, IntPtr lParam)
 	{
-		if (nCode >= 0 && wParam == (IntPtr)NativeMethods.WM_MOUSEMOVE && _isTrackingPosition)
+		if (nCode >= 0 && wParam == (IntPtr)NativeMethods.WM_MOUSEMOVE)
 		{
 			try
 			{
-				// 通知された移動先をそのまま使い、描画タイミングやDispatcherへの再通知を待たない。
+				// 通知された移動先をそのまま使い、Dispatcherへの再通知を待たない。
 				var mouse = Marshal.PtrToStructure<NativeMethods.MouseLlHookStruct>(lParam);
 				PositionNearCursor(mouse.Pt);
 			}
@@ -185,11 +117,6 @@ internal sealed class ClipboardStackCountWindow : Window
 		return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
 	}
 
-	private void OnRendering(object? sender, EventArgs e)
-	{
-		PositionNearCursor();
-	}
-
 	private void PositionNearCursor()
 	{
 		if (NativeMethods.GetCursorPos(out var cursor))
@@ -200,39 +127,111 @@ internal sealed class ClipboardStackCountWindow : Window
 
 	private void PositionNearCursor(NativeMethods.NativePoint cursor)
 	{
-		if (_handle == IntPtr.Zero || _cursorBadgeOffset is not { } offset)
+		if (Handle == IntPtr.Zero)
 		{
 			return;
 		}
 
-		// Win32の画面座標で配置し、負の座標や異なるDPIのモニターにも追従する。
-		Matrix transform = HwndSource.FromHwnd(_handle)?.CompositionTarget?.TransformToDevice ?? Matrix.Identity;
-		int x = cursor.X + (int)Math.Round(offset.X * transform.M11);
-		int y = cursor.Y + (int)Math.Round(offset.Y * transform.M22);
-		IntPtr monitor = NativeMethods.MonitorFromPoint(cursor, NativeMethods.MONITOR_DEFAULTTONEAREST);
+		var position = (X: cursor.X + _cursorOffset.X, Y: cursor.Y + _cursorOffset.Y);
 		var info = new NativeMethods.MonitorInfo
 		{
 			CbSize = (uint)Marshal.SizeOf<NativeMethods.MonitorInfo>()
 		};
-		if (NativeMethods.GetMonitorInfo(monitor, ref info))
+		if (NativeMethods.GetMonitorInfo(
+			NativeMethods.MonitorFromPoint(cursor, NativeMethods.MONITOR_DEFAULTTONEAREST), ref info))
 		{
-			// 透明な余白を除き、丸数字の描画範囲だけで右端・上端を補正する。
-			Rect badgeBounds = _badgeBorder.TransformToAncestor(this).TransformBounds(new Rect(_badgeBorder.RenderSize));
-			int badgeRightOffset = (int)Math.Ceiling(badgeBounds.Right * transform.M11);
-			int badgeTopOffset = (int)Math.Floor(badgeBounds.Top * transform.M22);
-			x = Math.Min(x, info.RcMonitor.Right - badgeRightOffset);
-			y = Math.Max(y, info.RcMonitor.Top - badgeTopOffset);
+			position = ClipboardStackCountPlacement.Place(
+				cursor.X, cursor.Y, _cursorOffset, _badgeSize, info.RcMonitor.Right, info.RcMonitor.Top);
 		}
 
-		if (_lastPosition is { } lastPosition && lastPosition.X == x && lastPosition.Y == y)
+		if (_lastPosition == position)
 		{
 			return;
 		}
 
-		if (NativeMethods.SetWindowPos(_handle, IntPtr.Zero, x, y, 0, 0,
+		if (NativeMethods.SetWindowPos(Handle, IntPtr.Zero, position.X, position.Y, 0, 0,
 			NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE))
 		{
-			_lastPosition = new NativeMethods.NativePoint { X = x, Y = y };
+			_lastPosition = position;
+		}
+	}
+
+	private double GetScale()
+	{
+		uint dpi = NativeMethods.GetDpiForWindow(Handle);
+		return dpi == 0 ? 1 : dpi / 96.0;
+	}
+
+	private static Drawing.Bitmap RenderBadge(string text, int size, double scale)
+	{
+		var (surface, foreground) = AppTheme.BadgeColors;
+		var bitmap = new Drawing.Bitmap(size, size, Drawing.Imaging.PixelFormat.Format32bppPArgb);
+		using var graphics = Drawing.Graphics.FromImage(bitmap);
+		graphics.SmoothingMode = SmoothingMode.AntiAlias;
+		graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+		graphics.Clear(Drawing.Color.Transparent);
+
+		using var foregroundBrush = new Drawing.SolidBrush(foreground);
+		using var surfaceBrush = new Drawing.SolidBrush(surface);
+		float border = (float)scale;
+		graphics.FillEllipse(foregroundBrush, 0, 0, size, size);
+		graphics.FillEllipse(surfaceBrush, border, border, size - border * 2, size - border * 2);
+
+		// 桁数が増えたときは丸枠に収まるよう縮小する。
+		using var path = new GraphicsPath();
+		using Drawing.Font font = Drawing.SystemFonts.MessageBoxFont ?? Drawing.SystemFonts.DefaultFont;
+		path.AddString(text, font.FontFamily, (int)Drawing.FontStyle.Regular, (float)(FontSize * scale),
+			Drawing.PointF.Empty, Drawing.StringFormat.GenericTypographic);
+		Drawing.RectangleF bounds = path.GetBounds();
+		if (bounds.Width > 0 && bounds.Height > 0)
+		{
+			float maxSize = (float)(TextMaxSize * scale);
+			float textScale = Math.Min(1, Math.Min(maxSize / bounds.Width, maxSize / bounds.Height));
+			graphics.TranslateTransform(size / 2f, size / 2f);
+			graphics.ScaleTransform(textScale, textScale);
+			graphics.TranslateTransform(-(bounds.X + bounds.Width / 2), -(bounds.Y + bounds.Height / 2));
+			graphics.FillPath(foregroundBrush, path);
+		}
+
+		return bitmap;
+	}
+
+	private void UpdateLayeredBitmap(Drawing.Bitmap bitmap)
+	{
+		IntPtr deviceContext = NativeMethods.CreateCompatibleDC(IntPtr.Zero);
+		IntPtr bitmapHandle = IntPtr.Zero;
+		IntPtr previousBitmap = IntPtr.Zero;
+		try
+		{
+			bitmapHandle = bitmap.GetHbitmap(Drawing.Color.FromArgb(0));
+			previousBitmap = NativeMethods.SelectObject(deviceContext, bitmapHandle);
+			var size = new NativeMethods.NativePoint { X = bitmap.Width, Y = bitmap.Height };
+			var source = new NativeMethods.NativePoint();
+			var blend = new NativeMethods.BlendFunction
+			{
+				SourceConstantAlpha = 255,
+				AlphaFormat = NativeMethods.AC_SRC_ALPHA
+			};
+			if (!NativeMethods.UpdateLayeredWindow(Handle, IntPtr.Zero, IntPtr.Zero, ref size,
+				deviceContext, ref source, 0, ref blend, NativeMethods.ULW_ALPHA))
+			{
+				Logger.Warning($"ClipboardStackCountWindow: 積み上げ件数を描画できませんでした。Win32Error={Marshal.GetLastWin32Error()}");
+			}
+		}
+		finally
+		{
+			if (previousBitmap != IntPtr.Zero)
+			{
+				NativeMethods.SelectObject(deviceContext, previousBitmap);
+			}
+			if (bitmapHandle != IntPtr.Zero)
+			{
+				NativeMethods.DeleteObject(bitmapHandle);
+			}
+			if (deviceContext != IntPtr.Zero)
+			{
+				NativeMethods.DeleteDC(deviceContext);
+			}
 		}
 	}
 }

@@ -82,11 +82,20 @@ internal static class NativeMethods
 	public const int WS_EX_NOACTIVATE = 0x08000000;
 	public const int WS_EX_TRANSPARENT = 0x00000020;
 	public const int WS_EX_TOOLWINDOW = 0x00000080;
+	public const int WS_EX_TOPMOST = 0x00000008;
+	public const int WS_EX_LAYERED = 0x00080000;
+	public const int WS_POPUP = unchecked((int)0x80000000);
+	public const int SM_CXMINTRACK = 34;
+	public const int SM_CYMINTRACK = 35;
+	public const uint ULW_ALPHA = 0x00000002;
+	public const byte AC_SRC_ALPHA = 1;
+	public static readonly IntPtr HWND_TOPMOST = new(-1);
 	public const uint SWP_NOSIZE = 0x0001;
 	public const uint SWP_NOMOVE = 0x0002;
 	public const uint SWP_NOZORDER = 0x0004;
 	public const uint SWP_NOACTIVATE = 0x0010;
 	public const uint SWP_FRAMECHANGED = 0x0020;
+	public const uint SWP_SHOWWINDOW = 0x0040;
 	public const uint GA_ROOT = 2;
 	public const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
 	public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
@@ -165,6 +174,15 @@ internal static class NativeMethods
 	{
 		public int X;
 		public int Y;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	public struct BlendFunction
+	{
+		public byte BlendOp;
+		public byte BlendFlags;
+		public byte SourceConstantAlpha;
+		public byte AlphaFormat;
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
@@ -361,6 +379,31 @@ internal static class NativeMethods
 	[DllImport("user32.dll", SetLastError = true)]
 	[return: MarshalAs(UnmanagedType.Bool)]
 	public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+	[DllImport("user32.dll", SetLastError = true)]
+	[return: MarshalAs(UnmanagedType.Bool)]
+	public static extern bool UpdateLayeredWindow(IntPtr hWnd, IntPtr hdcDst, IntPtr pptDst, ref NativePoint psize,
+		IntPtr hdcSrc, ref NativePoint pptSrc, uint crKey, ref BlendFunction pblend, uint dwFlags);
+
+	[DllImport("user32.dll")]
+	public static extern uint GetDpiForWindow(IntPtr hWnd);
+
+	[DllImport("user32.dll")]
+	public static extern int GetSystemMetrics(int nIndex);
+
+	[DllImport("gdi32.dll")]
+	public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+	[DllImport("gdi32.dll")]
+	[return: MarshalAs(UnmanagedType.Bool)]
+	public static extern bool DeleteDC(IntPtr hdc);
+
+	[DllImport("gdi32.dll")]
+	public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+
+	[DllImport("gdi32.dll")]
+	[return: MarshalAs(UnmanagedType.Bool)]
+	public static extern bool DeleteObject(IntPtr obj);
 
 	[DllImport("dwmapi.dll", PreserveSig = true)]
 	public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);

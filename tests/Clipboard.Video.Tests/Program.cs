@@ -75,6 +75,18 @@ Run("再生位置の補正は範囲内の時刻を保ち、負の位置や長さ
 	Equal(TimeSpan.Zero, ClipboardVideoTimeline.ClampPosition(duration, TimeSpan.FromSeconds(-1)));
 });
 
+Run("積み上げ件数はカーソルの右上に表示し、右端と上端では画面内に収める", () =>
+{
+	var offset = ClipboardStackCountPlacement.GetCursorOffset(1, 136, 39);
+	Equal(24, offset.X);
+	Equal(true, offset.Y is -35 or -36);
+	Equal((524, 500 + offset.Y), ClipboardStackCountPlacement.Place(500, 500, offset, 24, 1920, 0));
+	Equal((1896, 0), ClipboardStackCountPlacement.Place(1919, 5, offset, 24, 1920, 0));
+	Equal((-24, -1080), ClipboardStackCountPlacement.Place(-1, -1079, offset, 24, 0, -1080));
+	Equal(36, ClipboardStackCountPlacement.GetBadgePixelSize(1.5));
+	Equal((36, -53), ClipboardStackCountPlacement.GetCursorOffset(1.5, 204, 58));
+});
+
 Run("ギャラリーのサムネイルは表示に足りる最小の解像度で展開する", () =>
 {
 	Equal(300, ClipboardGalleryThumbnailPolicy.SelectDecodePixelSize(64, 1));

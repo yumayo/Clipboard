@@ -435,7 +435,7 @@ public static class ClipboardManager
 
 	private static void HookDispatcher_UnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
 	{
-		// このスレッドでは積み上げ件数も描画しており、ApplicationのDispatcherUnhandledExceptionは届かない。
+		// このスレッドの例外は、ApplicationのDispatcherUnhandledExceptionには届かない。
 		// 件数表示の描画に失敗しても、アプリとキーボードフックは動かし続ける。
 		e.Handled = true;
 		Logger.Error(e.Exception, "ClipboardManager: キーボードフックスレッドで未処理例外が発生しました。");
@@ -1029,7 +1029,6 @@ public static class ClipboardManager
 	{
 		_isStacking = false;
 		_stackedTexts.Clear();
-		// 透明ウィンドウを非表示にして再利用すると、再表示時に前回の件数が描画されたまま残ることがある。
 		// 積み上げごとに件数表示を作り直し、開始時は必ず0件から表示する。
 		DispatchStackCountAction(() =>
 		{
